@@ -31,7 +31,7 @@ import (
 	"sync"
 	"time"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // InitEnv is set to "1" in the environment of the re-executed init child so

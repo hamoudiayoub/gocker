@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // targetEnv selects what the program exec'd by the fake init does.

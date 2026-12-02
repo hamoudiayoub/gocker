@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"gocker/internal/container"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // errUnchanged aborts an UpdateState whose re-check found nothing to change.

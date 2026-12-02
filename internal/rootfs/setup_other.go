@@ -5,7 +5,7 @@ package rootfs
 import (
 	"errors"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 func setup(cfg *types.ContainerConfig, rootfsPath string) error {

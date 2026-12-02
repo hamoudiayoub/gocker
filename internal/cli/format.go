@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // commandWidth is the maximum width of the COMMAND column of `ps`, quotes excluded.

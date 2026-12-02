@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gocker/internal/container"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // deadPid returns the PID of a child that has exited and been reaped.

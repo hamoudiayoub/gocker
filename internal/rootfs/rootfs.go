@@ -31,7 +31,7 @@ import (
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // Setup must be called by the init child, already in its own mount

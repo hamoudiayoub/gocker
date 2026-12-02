@@ -34,8 +34,8 @@ import (
 	"strings"
 	"time"
 
-	"gocker/internal/lock"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/lock"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 var (

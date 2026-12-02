@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"gocker/internal/container"
-	"gocker/internal/runtime"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 func TestBuildEnv(t *testing.T) {

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"gocker/internal/paths"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/paths"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // newTestStore points GOCKER_ROOT at a temp dir and returns a store on
