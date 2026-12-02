@@ -1,0 +1,132 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	goruntime "runtime"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"gocker/internal/types"
+)
+
+// start implements Start. namespaces=false keeps the child in the caller's
+// namespaces: unit tests use it to exercise the pipe protocol without root.
+func start(opts StartOptions, namespaces bool) (*Process, error) {
+	cfg := opts.Config
+	if cfg == nil || cfg.ID == "" {
+		return nil, errors.New("runtime: start: a config with an ID is required")
+	}
+
+	attr := &syscall.SysProcAttr{}
+	if namespaces {
+		attr.Cloneflags = cloneFlags(cfg.NetworkMode)
+	}
+	if opts.CgroupDir != nil {
+		// clone3(CLONE_INTO_CGROUP): the child is born in the container
+		// cgroup, so its limits apply from the first instruction.
+		attr.UseCgroupFD = true
+		attr.CgroupFD = int(opts.CgroupDir.Fd())
+	}
+	// Always a new session (see Start): out of the caller's terminal job
+	// control, so the container only gets the signals the CLI forwards.
+	attr.Setsid = true
+	if cfg.TTY {
+		// The pty slave on the child's fd 0 becomes the controlling
+		// terminal of that session (TIOCSCTTY). Ctty is a child fd number.
+		if f, ok := opts.Stdin.(*os.File); !ok || f == nil {
+			return nil, errors.New("runtime: start: TTY mode needs the pty slave (*os.File) as Stdin")
+		}
+		attr.Setctty = true
+		attr.Ctty = 0
+	}
+	// No Pdeathsig, on purpose:
+	//  - Go's fork code records the parent PID and, right after
+	//    prctl(PR_SET_PDEATHSIG), kills the child if getppid() differs.
+	//    With CLONE_NEWPID getppid() returns 0 in the child (its parent is
+	//    outside its PID namespace), so the child would kill itself at once
+	//    (see syscall/exec_linux.go, "Signal self if parent is already dead").
+	//  - The signal fires when the *thread* that forked exits, not the
+	//    process. Go may retire that thread (a goroutine exiting while
+	//    locked to it, e.g. netns code in phase 4), killing a healthy
+	//    container. Making it reliable needs a goroutine locked to its
+	//    thread for the container's whole life.
+	// Parent death before Resume is already handled by the sync pipe (the
+	// child reads EOF and exits). After execve, a foreground CLI killed by
+	// SIGKILL leaves the container running (signals it can catch are
+	// forwarded by the CLI); `ps` reconciliation marks it stopped once it
+	// exits. Whether a container must die with its shim is a phase 2
+	// decision; if so, initproc can call prctl(PR_SET_PDEATHSIG) itself
+	// before ReceiveGo, with the shim forking from a locked thread.
+
+	syncR, syncW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("runtime: sync pipe: %w", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		syncR.Close()
+		syncW.Close()
+		return nil, fmt.Errorf("runtime: error pipe: %w", err)
+	}
+
+	cmd := exec.Command(selfExe, "init", cfg.ID)
+	// Keep the caller's environment (GOCKER_ROOT in particular): the child
+	// reloads config.json through paths. The container program never sees
+	// it: initproc execs with cfg.Env only.
+	cmd.Env = append(os.Environ(), InitEnv+"=1")
+	cmd.Stdin = opts.Stdin
+	cmd.Stdout = opts.Stdout
+	cmd.Stderr = opts.Stderr
+	cmd.ExtraFiles = []*os.File{syncR, errW} // fd SyncFD and ErrorFD in the child
+	cmd.SysProcAttr = attr
+
+	err = cmd.Start()
+	goruntime.KeepAlive(opts.CgroupDir) // its fd must stay open until the fork
+
+	// Close our copies of the child's ends at once: otherwise the error
+	// pipe never reaches EOF, and a dead child would not make the sync
+	// pipe write fail.
+	syncR.Close()
+	errW.Close()
+	if err != nil {
+		syncW.Close()
+		errR.Close()
+		return nil, fmt.Errorf("runtime: start init of container %s: %w", cfg.ShortID(), err)
+	}
+	return &Process{pid: cmd.Process.Pid, cmd: cmd, syncW: syncW, errR: errR}, nil
+}
+
+// cloneFlags returns the namespaces created for a container.
+func cloneFlags(networkMode string) uintptr {
+	flags := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS |
+		unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP)
+	if networkMode != types.NetworkHost {
+		flags |= unix.CLONE_NEWNET
+	}
+	return flags
+}
+
+// statusCode converts the status of a reaped process to a shell-style code.
+func statusCode(st *os.ProcessState) int {
+	ws, ok := st.Sys().(syscall.WaitStatus)
+	if !ok {
+		return st.ExitCode()
+	}
+	return waitStatusCode(ws)
+}
+
+// waitStatusCode returns the exit code, or 128+N when killed by signal N.
+func waitStatusCode(ws syscall.WaitStatus) int {
+	switch {
+	case ws.Exited():
+		return ws.ExitStatus()
+	case ws.Signaled():
+		return 128 + int(ws.Signal())
+	default:
+		return -1
+	}
+}

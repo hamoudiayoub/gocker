@@ -1,0 +1,261 @@
+package rootfs
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"golang.org/x/sys/unix"
+
+	"gocker/internal/types"
+)
+
+func setup(cfg *types.ContainerConfig, rootfsPath string) error {
+	root, err := validateRootfsPath(rootfsPath)
+	if err != nil {
+		return err
+	}
+
+	// 1. Nothing mounted from now on may propagate to the host: with the
+	// usual shared "/" (systemd), forgetting this pollutes the host's mounts.
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make / private (MS_REC|MS_PRIVATE): %w", err)
+	}
+
+	// 2. pivot_root requires the new root to be a mount point.
+	if err := unix.Mount(root, root, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("bind-mount rootfs %s on itself: %w", root, err)
+	}
+
+	// 3. Mounts inside the new root, while host paths are still reachable.
+	if _, err := mountInRoot(root, procMount); err != nil {
+		return err
+	}
+	if err := mountDev(root); err != nil {
+		return err
+	}
+	if err := mountSys(root, cfg.NetworkMode); err != nil {
+		return err
+	}
+	if err := mountEtcFiles(root, cfg); err != nil {
+		return err
+	}
+	if err := mountVolumes(root, cfg); err != nil {
+		return err
+	}
+
+	// 4. Switch roots and get rid of the old one.
+	if err := pivotRoot(root); err != nil {
+		return err
+	}
+	return maskPaths(cfg)
+}
+
+// mountInRoot creates the mount point of m inside root and mounts m on it.
+// It returns the host path of the mount point.
+func mountInRoot(root string, m mountSpec) (string, error) {
+	target, err := mkdirInRoot(root, m.dest, 0o755)
+	if err != nil {
+		return "", fmt.Errorf("mount %s: %w", m.dest, err)
+	}
+	if err := unix.Mount(m.source, target, m.fstype, m.flags, m.data); err != nil {
+		return "", fmt.Errorf("mount %s (%s, %q) on %s: %w", m.dest, m.fstype, m.data, target, err)
+	}
+	return target, nil
+}
+
+// mountDev mounts a tmpfs on /dev and populates it: device nodes, standard
+// symlinks, /dev/pts (private devpts instance) and /dev/shm.
+func mountDev(root string) error {
+	if _, err := mountInRoot(root, devMount); err != nil {
+		return err
+	}
+	for _, d := range defaultDevices {
+		if err := createDevice(root, d); err != nil {
+			return err
+		}
+	}
+	for _, l := range defaultDevSymlinks {
+		p, err := securePath(root, "/dev/"+l.name)
+		if err != nil {
+			return fmt.Errorf("symlink /dev/%s: %w", l.name, err)
+		}
+		if err := os.Symlink(l.target, p); err != nil {
+			return fmt.Errorf("symlink /dev/%s -> %s: %w", l.name, l.target, err)
+		}
+	}
+	if _, err := mountInRoot(root, devptsMount); err != nil {
+		return err
+	}
+	if _, err := mountInRoot(root, shmMount); err != nil {
+		return err
+	}
+	return nil
+}
+
+// createDevice creates the character device d in the container's /dev. When
+// mknod is not allowed (EPERM), it bind-mounts the host's node instead,
+// which is still reachable because pivot_root has not happened yet.
+func createDevice(root string, d device) error {
+	dest := "/dev/" + d.name
+	p, err := securePath(root, dest)
+	if err != nil {
+		return fmt.Errorf("device %s: %w", dest, err)
+	}
+	perm := uint32(d.perm.Perm())
+	err = unix.Mknod(p, unix.S_IFCHR|perm, int(unix.Mkdev(d.major, d.minor)))
+	if err == nil {
+		// mknod is subject to the umask: set the mode explicitly.
+		if err := unix.Chmod(p, perm); err != nil {
+			return fmt.Errorf("chmod device %s to %o: %w", p, perm, err)
+		}
+		return nil
+	}
+	if !isMknodDenied(err) {
+		return fmt.Errorf("mknod %s (%d:%d): %w", p, d.major, d.minor, err)
+	}
+	target, ferr := fileInRoot(root, dest)
+	if ferr != nil {
+		return fmt.Errorf("mknod %s: %v; bind fallback: %w", p, err, ferr)
+	}
+	if berr := unix.Mount(dest, target, "", unix.MS_BIND, ""); berr != nil {
+		return fmt.Errorf("mknod %s: %v; bind-mount host %s: %w", p, err, dest, berr)
+	}
+	return nil
+}
+
+// mountSys mounts a read-only sysfs on /sys. With the host network
+// namespace the kernel may refuse a new sysfs instance; the host's /sys is
+// then bind-mounted recursively and every mount of it remounted read-only.
+func mountSys(root, networkMode string) error {
+	target, err := mkdirInRoot(root, sysMount.dest, 0o755)
+	if err != nil {
+		return fmt.Errorf("mount /sys: %w", err)
+	}
+	err = unix.Mount(sysMount.source, target, sysMount.fstype, sysMount.flags, sysMount.data)
+	if err == nil {
+		return nil
+	}
+	if networkMode != types.NetworkHost {
+		return fmt.Errorf("mount /sys (sysfs, read-only) on %s: %w", target, err)
+	}
+	if berr := bindReadOnly("/sys", target); berr != nil {
+		return fmt.Errorf("mount /sys (sysfs) on %s: %v; host /sys fallback: %w", target, err, berr)
+	}
+	return nil
+}
+
+// bindReadOnly bind-mounts src recursively on target, then remounts target
+// and every submount read-only (a remount only applies to one mount).
+func bindReadOnly(src, target string) error {
+	if err := unix.Mount(src, target, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("rbind %s on %s: %w", src, target, err)
+	}
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("list submounts of %s: %w", target, err)
+	}
+	mounts, err := submountsUnder(f, target)
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("list submounts of %s: %w", target, err)
+	}
+	if len(mounts) == 0 {
+		return fmt.Errorf("rbind %s on %s: mount not found in mountinfo", src, target)
+	}
+	for _, mp := range mounts {
+		if err := unix.Mount("", mp, "", roRemountFlags, ""); err != nil {
+			return fmt.Errorf("remount %s read-only: %w", mp, err)
+		}
+	}
+	return nil
+}
+
+// pivotRoot makes root the new "/" of the mount namespace: pivot_root(root,
+// root/.oldroot), chdir("/"), then detaches and removes /.oldroot.
+//
+// Several containers may share one --rootfs directory, and the .oldroot
+// directory lives on that shared filesystem: a concurrent container can
+// remove it at any time. Removing it from another mount namespace makes the
+// kernel lazily detach whatever we mounted there, so ENOENT/EINVAL after a
+// successful pivot_root mean the old root is already gone. The final rmdir
+// is the safety net: it fails with EBUSY if the old root is still mounted.
+func pivotRoot(root string) error {
+	put := filepath.Join(root, oldRootName)
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = mkdirOldRoot(put); err != nil {
+			return err
+		}
+		// ENOENT: a concurrent container removed put after our mkdir; retry.
+		if err = unix.PivotRoot(root, put); !errors.Is(err, unix.ENOENT) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("pivot_root %s %s: %w", root, put, err)
+	}
+	if err := unix.Chdir("/"); err != nil {
+		return fmt.Errorf("chdir / after pivot_root: %w", err)
+	}
+	old := "/" + oldRootName
+	if err := unix.Unmount(old, unix.MNT_DETACH); err != nil &&
+		!errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("detach old root %s: %w", old, err)
+	}
+	if err := unix.Rmdir(old); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("remove old root mount point %s: %w", old, err)
+	}
+	return nil
+}
+
+// mkdirOldRoot creates the pivot_root put_old directory (mode 0700). An
+// existing real directory is reused: left by a crashed container, or in use
+// by a concurrent one sharing the rootfs.
+func mkdirOldRoot(p string) error {
+	err := unix.Mkdir(p, 0o700)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("create old root mount point %s: %w", p, err)
+	}
+	fi, lerr := os.Lstat(p)
+	if lerr != nil {
+		return fmt.Errorf("stat old root mount point %s: %w", p, lerr)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("old root mount point %s exists and is not a directory", p)
+	}
+	return nil
+}
+
+// mountEtcFiles is the hook for /etc/hostname, /etc/hosts and
+// /etc/resolv.conf, prepared on the host and bind-mounted before pivot_root.
+//
+// TODO(phase4): bind-mount the files written by the shim (fileInRoot + MS_BIND).
+func mountEtcFiles(root string, cfg *types.ContainerConfig) error {
+	return nil
+}
+
+// mountVolumes is the hook for -v bind mounts, done before pivot_root while
+// the host sources are reachable. Volumes are refused until then rather than
+// silently ignored.
+//
+// TODO(phase5): securejoin each Destination, MS_BIND|MS_REC, remount ro when ReadOnly.
+func mountVolumes(root string, cfg *types.ContainerConfig) error {
+	if len(cfg.Volumes) > 0 {
+		return fmt.Errorf("volumes are not supported yet (%d requested)", len(cfg.Volumes))
+	}
+	return nil
+}
+
+// maskPaths is the hook for masked and read-only /proc paths, applied after
+// pivot_root.
+//
+// TODO(phase5): bind /dev/null over /proc/kcore, /proc/keys, /proc/timer_list;
+// remount /proc/sys, /proc/sysrq-trigger, /proc/irq, /proc/bus read-only.
+func maskPaths(cfg *types.ContainerConfig) error {
+	return nil
+}
