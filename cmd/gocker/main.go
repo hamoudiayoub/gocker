@@ -4,8 +4,8 @@ package main
 import (
 	"os"
 
-	"gocker/internal/cli"
-	"gocker/internal/initproc"
+	"github.com/hamoudiayoub/gocker/internal/cli"
+	"github.com/hamoudiayoub/gocker/internal/initproc"
 )
 
 func main() {

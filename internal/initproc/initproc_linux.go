@@ -8,11 +8,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"gocker/internal/container"
-	"gocker/internal/paths"
-	"gocker/internal/rootfs"
-	"gocker/internal/runtime"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/paths"
+	"github.com/hamoudiayoub/gocker/internal/rootfs"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // hostSystem returns the real setup steps.

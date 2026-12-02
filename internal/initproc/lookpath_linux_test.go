@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
 )
 
 func writeFile(t *testing.T, path string, mode os.FileMode) {

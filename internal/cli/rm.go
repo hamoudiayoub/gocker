@@ -9,7 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/container"
 )
 
 // killTimeout bounds how long `rm -f` waits for a killed container to exit.

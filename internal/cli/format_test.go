@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 func TestHumanDuration(t *testing.T) {

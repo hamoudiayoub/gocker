@@ -1,4 +1,4 @@
-module gocker
+module github.com/hamoudiayoub/gocker
 
 go 1.26.0
 

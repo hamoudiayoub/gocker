@@ -18,9 +18,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"gocker/internal/container"
-	"gocker/internal/paths"
-	"gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/paths"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
 )
 
 // exitCodeError is the exit code of gocker's own failures and usage errors.

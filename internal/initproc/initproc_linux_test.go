@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"gocker/internal/runtime"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 const (

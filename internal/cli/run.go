@@ -16,9 +16,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"gocker/internal/container"
-	"gocker/internal/runtime"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // defaultPath is the container PATH when -e PATH=... is not given (Docker's default).

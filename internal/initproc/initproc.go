@@ -25,8 +25,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gocker/internal/runtime"
-	"gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // defaultPath is used when the container environment has no (or an empty) PATH.
