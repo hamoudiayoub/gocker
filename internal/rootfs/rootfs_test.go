@@ -97,6 +97,7 @@ func TestMountSpecs(t *testing.T) {
 			"newinstance,ptmxmode=0666,mode=0620,gid=5"},
 		{"shm", shmMount, "/dev/shm", "tmpfs", nsn, "mode=1777,size=65536k"},
 		{"sys", sysMount, "/sys", "sysfs", unix.MS_RDONLY | nsn, ""},
+		{"cgroup", cgroupMount, "/sys/fs/cgroup", "cgroup2", unix.MS_RDONLY | nsn, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

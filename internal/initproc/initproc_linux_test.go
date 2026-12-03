@@ -3,10 +3,14 @@ package initproc
 // The full child flow (run) is tested with the helper-process pattern: the
 // test re-executes this test binary with the two pipes on fd 3 and 4, and
 // TestMain runs run() with FAKE privileged steps (config loader, hostname,
-// lo, rootfs). Only the parts that are harmless without namespaces are
-// real: fd flags, the pipe protocol, chdir, PATH lookup and execve.
+// lo, rootfs, cgroup namespace). Only the parts that are harmless without
+// namespaces are real: fd flags, the pipe protocol, chdir, PATH lookup and
+// execve, and for --init the fork, the signal relay and the reaping (the
+// fake init is a child subreaper, so orphans come to it as they would to
+// PID 1). The program is this test binary again, in a target mode.
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -14,11 +18,16 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/hamoudiayoub/gocker/internal/runtime"
 	"github.com/hamoudiayoub/gocker/internal/types"
@@ -32,9 +41,11 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	switch {
-	case os.Getenv(targetEnv) != "":
+	switch mode := os.Getenv(targetEnv); {
+	case mode == "check":
 		os.Exit(checkTarget())
+	case mode != "":
+		os.Exit(runTarget(mode))
 	case os.Getenv(helperEnv) == "1":
 		os.Exit(run(os.Args[1:], fakeSystem(os.Getenv(configEnv), os.Getenv(logEnv))))
 	}
@@ -63,6 +74,10 @@ func fakeSystem(configPath, logPath string) system {
 				return nil, err
 			}
 			return &cfg, nil
+		},
+		unshareCgroupNS: func() error {
+			logf("unshare cgroupns")
+			return nil
 		},
 		sethostname: func(name string) error {
 			logf("hostname %s", name)
@@ -127,6 +142,144 @@ func checkTarget() int {
 	return 0
 }
 
+// runTarget plays the --init program (or one of its descendants) in mode:
+//
+//	exit-N         exit with status N
+//	kill-self-N    kill itself with signal N
+//	ids            print "pid <pid> ppid <ppid> pgid <pgid>"
+//	trap           print "ready", then "got <n>" for each signal received;
+//	               exit 0 after SIGTERM
+//	sleep          print "ready" and sleep, with no signal handler
+//	orphans        make 3 orphans that exit after 0.5 s, check that they are
+//	               re-parented to init and then reaped, print "reaped 3"
+//	orphan-parent  start 3 "nap" children, print their PIDs, exit at once
+//	nap            sleep 0.5 s
+func runTarget(mode string) int {
+	if mode == "trap" || mode == "sleep" {
+		// No PID namespace here: do not outlive a fake init killed by a
+		// failing test.
+		unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(syscall.SIGKILL), 0, 0, 0)
+	}
+	switch {
+	case strings.HasPrefix(mode, "exit-"):
+		code, _ := strconv.Atoi(strings.TrimPrefix(mode, "exit-"))
+		return code
+	case strings.HasPrefix(mode, "kill-self-"):
+		n, _ := strconv.Atoi(strings.TrimPrefix(mode, "kill-self-"))
+		syscall.Kill(os.Getpid(), syscall.Signal(n))
+		time.Sleep(5 * time.Second)
+		return 99
+	case mode == "ids":
+		fmt.Printf("pid %d ppid %d pgid %d\n", os.Getpid(), os.Getppid(), syscall.Getpgrp())
+		return 0
+	case mode == "trap":
+		ch := make(chan os.Signal, 16)
+		signal.Notify(ch, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGHUP, syscall.SIGINT,
+			syscall.SIGWINCH, syscall.SIGQUIT, syscall.SIGCONT, syscall.Signal(40), syscall.SIGTERM)
+		fmt.Println("ready")
+		for sig := range ch {
+			fmt.Printf("got %d\n", sig.(syscall.Signal))
+			if sig == syscall.SIGTERM {
+				return 0
+			}
+		}
+		return 99
+	case mode == "sleep":
+		fmt.Println("ready")
+		time.Sleep(time.Hour)
+		return 99
+	case mode == "orphans":
+		return makeOrphans()
+	case mode == "orphan-parent":
+		for i := 0; i < 3; i++ {
+			c := exec.Command("/proc/self/exe")
+			c.Env = []string{targetEnv + "=nap"}
+			if err := c.Start(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Println(c.Process.Pid)
+		}
+		return 0
+	case mode == "nap":
+		time.Sleep(500 * time.Millisecond)
+		return 0
+	}
+	fmt.Fprintf(os.Stderr, "unknown target mode %q\n", mode)
+	return 98
+}
+
+// makeOrphans is the "orphans" target: run as the --init program, so its
+// parent is the (subreaper) fake init.
+func makeOrphans() int {
+	initPid := os.Getppid()
+	parent := exec.Command("/proc/self/exe")
+	parent.Env = []string{targetEnv + "=orphan-parent"}
+	out, err := parent.Output()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "orphan-parent: %v\n", err)
+		return 1
+	}
+	pids := strings.Fields(string(out))
+	if len(pids) != 3 {
+		fmt.Fprintf(os.Stderr, "orphan-parent printed %q, want 3 PIDs\n", out)
+		return 1
+	}
+	var problems []string
+	// Their parent has exited: they must belong to init now (they are
+	// still napping, so they cannot have been reaped yet).
+	for _, pid := range pids {
+		ppid, _, err := procStat(pid)
+		switch {
+		case err != nil:
+			problems = append(problems, fmt.Sprintf("orphan %s gone too early: %v", pid, err))
+		case ppid != initPid:
+			problems = append(problems, fmt.Sprintf("orphan %s has parent %d, want init %d", pid, ppid, initPid))
+		}
+	}
+	// Once they exit, init must reap them: /proc/<pid> disappears.
+	deadline := time.Now().Add(10 * time.Second)
+	for _, pid := range pids {
+		for {
+			_, state, err := procStat(pid)
+			if err != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				problems = append(problems, fmt.Sprintf("orphan %s not reaped (state %c)", pid, state))
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if len(problems) > 0 {
+		fmt.Fprintln(os.Stderr, strings.Join(problems, "\n"))
+		return 1
+	}
+	fmt.Printf("reaped %d\n", len(pids))
+	return 0
+}
+
+// procStat returns the parent PID and the state of process pid.
+func procStat(pid string) (ppid int, state byte, err error) {
+	data, err := os.ReadFile("/proc/" + pid + "/stat")
+	if err != nil {
+		return 0, 0, err
+	}
+	// pid (comm) state ppid ...; comm may contain spaces and parentheses.
+	s := string(data)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, 0, fmt.Errorf("malformed stat %q", s)
+	}
+	f := strings.Fields(s[i+1:])
+	if len(f) < 2 || f[0] == "" {
+		return 0, 0, fmt.Errorf("malformed stat %q", s)
+	}
+	ppid, err = strconv.Atoi(f[1])
+	return ppid, f[0][0], err
+}
+
 // helper is a fake init started by the test, with the pipes held by the parent.
 type helper struct {
 	t       *testing.T
@@ -134,15 +287,37 @@ type helper struct {
 	syncW   *os.File
 	errR    *os.File
 	stdinW  *os.File
-	stderr  bytes.Buffer
+	stdout  chan string // lines written by the helper and its program
+	stderr  syncBuffer
 	root    string // GOCKER_ROOT of the helper
 	logPath string
 	waited  bool
 }
 
+// syncBuffer is a bytes.Buffer safe for the copying goroutine of exec.Cmd
+// and a test reading it after a timeout.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 const timeout = 20 * time.Second
 
-func startHelper(t *testing.T, cfg *types.ContainerConfig) *helper {
+// startHelper starts a fake init for cfg. extraEnv is added to the helper's
+// own environment (not to the program's, which is cfg.Env).
+func startHelper(t *testing.T, cfg *types.ContainerConfig, extraEnv ...string) *helper {
 	t.Helper()
 	dir := t.TempDir()
 	h := &helper{t: t, root: filepath.Join(dir, "root"), logPath: filepath.Join(dir, "calls.log")}
@@ -158,6 +333,7 @@ func startHelper(t *testing.T, cfg *types.ContainerConfig) *helper {
 	syncR, syncW := pipe(t)
 	errR, errW := pipe(t)
 	stdinR, stdinW := pipe(t)
+	stdoutR, stdoutW := pipe(t)
 	h.syncW, h.errR, h.stdinW = syncW, errR, stdinW
 
 	h.cmd = exec.Command("/proc/self/exe", "test-id")
@@ -168,26 +344,70 @@ func startHelper(t *testing.T, cfg *types.ContainerConfig) *helper {
 		logEnv+"="+h.logPath,
 		"GOCKER_ROOT="+h.root,
 	)
+	h.cmd.Env = append(h.cmd.Env, extraEnv...)
 	h.cmd.Stdin = stdinR
+	h.cmd.Stdout = stdoutW
 	h.cmd.Stderr = &h.stderr
+	h.cmd.WaitDelay = 5 * time.Second // a stray process holding stderr
 	h.cmd.ExtraFiles = []*os.File{syncR, errW}
 	err = h.cmd.Start()
 	syncR.Close()
 	errW.Close()
 	stdinR.Close()
+	stdoutW.Close()
 	if err != nil {
+		stdoutR.Close()
 		t.Fatalf("start helper: %v", err)
 	}
+	h.stdout = make(chan string, 100)
+	go func() {
+		defer close(h.stdout)
+		defer stdoutR.Close()
+		sc := bufio.NewScanner(stdoutR)
+		for sc.Scan() {
+			h.stdout <- sc.Text()
+		}
+	}()
 	t.Cleanup(func() {
 		h.syncW.Close()
 		h.errR.Close()
 		h.stdinW.Close()
 		if !h.waited {
-			h.cmd.Process.Kill()
+			h.kill()
 			h.cmd.Wait()
 		}
 	})
 	return h
+}
+
+// kill kills the helper. A long-running --init program dies with it (it
+// sets PR_SET_PDEATHSIG, see runTarget).
+func (h *helper) kill() {
+	h.cmd.Process.Kill()
+}
+
+// line returns the next line written on the helper's stdout.
+func (h *helper) line() string {
+	h.t.Helper()
+	select {
+	case l, ok := <-h.stdout:
+		if !ok {
+			h.t.Fatalf("helper stdout closed; stderr:\n%s", h.stderr.String())
+		}
+		return l
+	case <-time.After(timeout):
+		h.kill()
+		h.t.Fatalf("no line on stdout within %v; stderr:\n%s", timeout, h.stderr.String())
+	}
+	return ""
+}
+
+// signal sends sig to the helper (the fake init).
+func (h *helper) signal(sig syscall.Signal) {
+	h.t.Helper()
+	if err := h.cmd.Process.Signal(sig); err != nil {
+		h.t.Fatalf("signal %v to the helper: %v", sig, err)
+	}
 }
 
 func pipe(t *testing.T) (*os.File, *os.File) {
@@ -209,7 +429,7 @@ func (h *helper) within(what string, fn func()) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		h.cmd.Process.Kill()
+		h.kill()
 		h.t.Fatalf("%s did not return within %v; helper stderr:\n%s", what, timeout, h.stderr.String())
 	}
 }
@@ -248,35 +468,168 @@ func (h *helper) calls() string {
 	return string(data)
 }
 
+// The program gets cfg.Args, cfg.Env and the working directory, no pipe
+// survives, and the error pipe reaches EOF while the program still runs:
+// closed by execve, or explicitly by init with --init. With
+// UnshareCgroupEnv, the cgroup namespace is unshared before anything else.
 func TestInitExecs(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	wd := filepath.Join(dir, "work")
-	if err := os.Mkdir(wd, 0o755); err != nil {
+	for _, tt := range []struct {
+		name     string
+		init     bool
+		extraEnv []string
+		unshare  bool
+	}{
+		{name: "exec"},
+		{name: "exec with cgroupns", extraEnv: []string{runtime.UnshareCgroupEnv + "=1"}, unshare: true},
+		{name: "init", init: true},
+		{name: "init with cgroupns", init: true, extraEnv: []string{runtime.UnshareCgroupEnv + "=1"}, unshare: true},
+		{name: "cgroupns env not 1", extraEnv: []string{runtime.UnshareCgroupEnv + "=0"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			wd := filepath.Join(dir, "work")
+			if err := os.Mkdir(wd, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			h := startHelper(t, &types.ContainerConfig{
+				ID:          "test-id",
+				Args:        []string{exe, wd},
+				Env:         []string{targetEnv + "=check", "FOO=bar", "PATH=/nonexistent"},
+				WorkingDir:  wd,
+				Hostname:    "box",
+				NetworkMode: types.NetworkNone,
+				RootfsDir:   filepath.Join(dir, "rootfs"),
+				Init:        tt.init,
+			}, tt.extraEnv...)
+			h.sendGo()
+			if ie := h.report(); ie != nil {
+				t.Fatalf("error report %+v, want EOF (program started)", ie)
+			}
+			if code := h.wait(); code != 0 {
+				t.Fatalf("container program exited %d:\n%s", code, h.stderr.String())
+			}
+			want := "load test-id\nhostname box\nlo up\nrootfs " + filepath.Join(dir, "rootfs") + "\n"
+			if tt.unshare {
+				want = "unshare cgroupns\n" + want
+			}
+			if got := h.calls(); got != want {
+				t.Errorf("setup calls:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// With --init, the program is a child of init, in its own process group.
+func TestInitProgramIsChild(t *testing.T) {
+	h := startInit(t, "ids")
+	f := strings.Fields(h.line()) // pid <pid> ppid <ppid> pgid <pgid>
+	if len(f) != 6 {
+		t.Fatalf("unexpected output %q", f)
+	}
+	if want := strconv.Itoa(h.cmd.Process.Pid); f[3] != want {
+		t.Errorf("program's parent = %s, want init %s", f[3], want)
+	}
+	if f[5] != f[1] {
+		t.Errorf("program's process group = %s, want its own (%s)", f[5], f[1])
+	}
+	if code := h.wait(); code != 0 {
+		t.Errorf("init exited %d, want 0; stderr:\n%s", code, h.stderr.String())
+	}
+}
+
+// startInit starts a fake init in --init mode running this test binary as
+// the program in target mode, sends the go signal and checks that the error
+// pipe reached EOF.
+func startInit(t *testing.T, mode string) *helper {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
 	h := startHelper(t, &types.ContainerConfig{
 		ID:          "test-id",
-		Args:        []string{exe, wd},
-		Env:         []string{targetEnv + "=check", "FOO=bar", "PATH=/nonexistent"},
-		WorkingDir:  wd,
-		Hostname:    "box",
-		NetworkMode: types.NetworkNone,
-		RootfsDir:   filepath.Join(dir, "rootfs"),
+		Args:        []string{exe},
+		Env:         []string{targetEnv + "=" + mode},
+		NetworkMode: types.NetworkHost,
+		RootfsDir:   t.TempDir(),
+		Init:        true,
 	})
 	h.sendGo()
 	if ie := h.report(); ie != nil {
-		t.Fatalf("error report %+v, want EOF (execve succeeded)", ie)
+		t.Fatalf("error report %+v, want EOF (program started)", ie)
+	}
+	return h
+}
+
+func TestInitExitStatus(t *testing.T) {
+	for _, tt := range []struct {
+		mode string
+		want int
+	}{
+		{"exit-0", 0},
+		{"exit-7", 7},
+		{"exit-255", 255},
+		{"kill-self-9", 128 + 9},
+		{"kill-self-15", 128 + 15},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			h := startInit(t, tt.mode)
+			if code := h.wait(); code != tt.want {
+				t.Errorf("init exited %d, want %d; stderr:\n%s", code, tt.want, h.stderr.String())
+			}
+		})
+	}
+}
+
+// Every catchable signal sent to init reaches the program; SIGTERM ends it.
+func TestInitRelaysSignals(t *testing.T) {
+	h := startInit(t, "trap")
+	if got := h.line(); got != "ready" {
+		t.Fatalf("program said %q, want ready", got)
+	}
+	for _, sig := range []syscall.Signal{
+		syscall.SIGUSR1, syscall.SIGHUP, syscall.SIGINT, syscall.SIGWINCH,
+		syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGCONT, syscall.Signal(40),
+	} {
+		h.signal(sig)
+		if got, want := h.line(), fmt.Sprintf("got %d", sig); got != want {
+			t.Errorf("after %v: program said %q, want %q", sig, got, want)
+		}
+	}
+	h.signal(syscall.SIGTERM)
+	if got, want := h.line(), fmt.Sprintf("got %d", syscall.SIGTERM); got != want {
+		t.Errorf("after SIGTERM: program said %q, want %q", got, want)
 	}
 	if code := h.wait(); code != 0 {
-		t.Fatalf("container program exited %d:\n%s", code, h.stderr.String())
+		t.Errorf("init exited %d, want 0 (the program's code); stderr:\n%s", code, h.stderr.String())
 	}
-	want := "load test-id\nhostname box\nlo up\nrootfs " + filepath.Join(dir, "rootfs") + "\n"
-	if got := h.calls(); got != want {
-		t.Errorf("setup calls:\n%s\nwant:\n%s", got, want)
+}
+
+// A program without handlers dies of the relayed signal (it is not PID 1),
+// and init exits with 128+N.
+func TestInitRelayedSignalKills(t *testing.T) {
+	h := startInit(t, "sleep")
+	if got := h.line(); got != "ready" {
+		t.Fatalf("program said %q, want ready", got)
+	}
+	h.signal(syscall.SIGTERM)
+	if code := h.wait(); code != 128+int(syscall.SIGTERM) {
+		t.Errorf("init exited %d, want %d; stderr:\n%s", code, 128+int(syscall.SIGTERM), h.stderr.String())
+	}
+}
+
+// Orphans re-parented to init are reaped: none is left as a zombie.
+func TestInitReapsOrphans(t *testing.T) {
+	h := startInit(t, "orphans")
+	if got := h.line(); got != "reaped 3" {
+		t.Errorf("program said %q, want %q; stderr:\n%s", got, "reaped 3", h.stderr.String())
+	}
+	if code := h.wait(); code != 0 {
+		t.Errorf("init exited %d, want 0; stderr:\n%s", code, h.stderr.String())
 	}
 }
 
@@ -373,6 +726,21 @@ func TestInitFailures(t *testing.T) {
 			name:     "missing working directory",
 			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, WorkingDir: filepath.Join(dir, "nope")},
 			wantCode: 125, wantMsg: "chdir",
+		},
+		{
+			name:     "--init: command not in PATH",
+			cfg:      types.ContainerConfig{Args: []string{"no-such-command"}, Env: []string{"PATH=" + empty}, Init: true},
+			wantCode: 127, wantMsg: "executable file not found",
+		},
+		{
+			name:     "--init: absolute path missing",
+			cfg:      types.ContainerConfig{Args: []string{"/no/such/program"}, Init: true},
+			wantCode: 127, wantMsg: "exec /no/such/program",
+		},
+		{
+			name:     "--init: absolute path not executable",
+			cfg:      types.ContainerConfig{Args: []string{notExec}, Init: true},
+			wantCode: 126, wantMsg: "permission denied",
 		},
 		{
 			name: "host network and default rootfs",

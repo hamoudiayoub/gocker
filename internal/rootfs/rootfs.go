@@ -6,11 +6,18 @@
 //
 //  1. mount("", "/", MS_REC|MS_PRIVATE): nothing propagates to the host;
 //  2. bind-mount the new root on itself, so that pivot_root accepts it;
-//  3. mount /proc, /dev (tmpfs, device nodes, symlinks, /dev/pts, /dev/shm)
-//     and a read-only /sys inside the new root, while host paths are still
-//     reachable for the fallbacks (host device nodes, host /sys);
+//  3. mount /proc, /dev (tmpfs, device nodes, symlinks, /dev/pts, /dev/shm),
+//     a read-only /sys and a read-only cgroup2 on /sys/fs/cgroup inside the
+//     new root, while host paths are still reachable for the fallbacks (host
+//     device nodes, host /sys);
 //  4. pivot_root(root, root/.oldroot), chdir("/"), detach and remove the
 //     old root.
+//
+// The cgroup2 mount is rooted at the root of the calling thread's cgroup
+// namespace: Setup must run on the thread that owns the container's cgroup
+// namespace (initproc locks its main goroutine to the main thread and
+// unshares the namespace there). Failing to mount it is fatal (see
+// mountCgroup).
 //
 // Every mount point is resolved with filepath-securejoin: symlinks inside
 // the rootfs are followed as if the rootfs were "/", so a hostile rootfs
@@ -37,8 +44,10 @@ import (
 // Setup must be called by the init child, already in its own mount
 // namespace, with rootfsPath the directory that becomes "/". On return the
 // process is chrooted via pivot_root into rootfsPath with cwd "/", /proc,
-// /dev (+ /dev/pts, /dev/shm) and a read-only /sys mounted, and the old
-// root detached and removed. Nothing propagates to the host.
+// /dev (+ /dev/pts, /dev/shm), a read-only /sys and a read-only cgroup2 on
+// /sys/fs/cgroup mounted, and the old root detached and removed. Nothing
+// propagates to the host. Call it on the thread that owns the container's
+// cgroup namespace.
 func Setup(cfg *types.ContainerConfig, rootfsPath string) error {
 	if cfg == nil {
 		return errors.New("rootfs setup: nil container config")

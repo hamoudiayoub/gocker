@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -306,7 +307,7 @@ func TestStartValidation(t *testing.T) {
 }
 
 func TestCloneFlags(t *testing.T) {
-	base := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP)
+	base := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC)
 	tests := map[string]uintptr{
 		types.NetworkHost:   base,
 		types.NetworkNone:   base | unix.CLONE_NEWNET,
@@ -314,10 +315,53 @@ func TestCloneFlags(t *testing.T) {
 		"":                  base | unix.CLONE_NEWNET,
 	}
 	for mode, want := range tests {
-		if got := cloneFlags(mode); got != want {
-			t.Errorf("cloneFlags(%q) = %#x, want %#x", mode, got, want)
+		// Without a cgroup dir, clone creates the cgroup namespace (rooted
+		// at the caller's cgroup, which is also the child's).
+		if got := cloneFlags(mode, false); got != want|unix.CLONE_NEWCGROUP {
+			t.Errorf("cloneFlags(%q, false) = %#x, want %#x", mode, got, want|unix.CLONE_NEWCGROUP)
+		}
+		// Born in its cgroup: init unshares the cgroup namespace itself.
+		if got := cloneFlags(mode, true); got != want {
+			t.Errorf("cloneFlags(%q, true) = %#x, want %#x (no CLONE_NEWCGROUP)", mode, got, want)
 		}
 	}
+}
+
+func TestChildEnv(t *testing.T) {
+	environ := []string{
+		"PATH=/usr/bin",
+		InitEnv + "=0",            // stale copies must not shadow ours
+		UnshareCgroupEnv + "=1",   // (the first KEY= entry wins)
+		"GOCKER_ROOT=/var/lib/gk", // kept: the child reloads config.json
+		InitEnv + "X=keep",        // only exact keys are dropped
+	}
+	want := []string{"PATH=/usr/bin", "GOCKER_ROOT=/var/lib/gk", InitEnv + "X=keep", InitEnv + "=1"}
+	if got := childEnv(environ, false); !slices.Equal(got, want) {
+		t.Errorf("childEnv(false) = %q, want %q", got, want)
+	}
+	want = append(want, UnshareCgroupEnv+"=1")
+	if got := childEnv(environ, true); !slices.Equal(got, want) {
+		t.Errorf("childEnv(true) = %q, want %q", got, want)
+	}
+	if got := childEnv(nil, false); !slices.Equal(got, []string{InitEnv + "=1"}) {
+		t.Errorf("childEnv(nil) = %q", got)
+	}
+}
+
+// Start passes UnshareCgroupEnv only when the child is created in its
+// cgroup, i.e. never in these namespace-less tests.
+func TestChildEnvOfStart(t *testing.T) {
+	t.Setenv(UnshareCgroupEnv, "1")
+	p := startFake(t, "exec-exit-0", StartOptions{})
+	for _, kv := range p.cmd.Env {
+		if strings.HasPrefix(kv, UnshareCgroupEnv+"=") {
+			t.Errorf("child environment has %q without a cgroup dir", kv)
+		}
+	}
+	if err := resume(t, p); err != nil {
+		t.Fatalf("Resume = %v", err)
+	}
+	wantExit(t, p, 0)
 }
 
 func TestWaitStatusCode(t *testing.T) {
@@ -334,8 +378,8 @@ func TestWaitStatusCode(t *testing.T) {
 		{0x7f | syscall.WaitStatus(syscall.SIGSTOP)<<8, -1}, // stopped, not exited
 	}
 	for _, tt := range tests {
-		if got := waitStatusCode(tt.ws); got != tt.want {
-			t.Errorf("waitStatusCode(%#x) = %d, want %d", uint32(tt.ws), got, tt.want)
+		if got := WaitStatusCode(tt.ws); got != tt.want {
+			t.Errorf("WaitStatusCode(%#x) = %d, want %d", uint32(tt.ws), got, tt.want)
 		}
 	}
 }

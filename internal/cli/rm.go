@@ -4,16 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/hamoudiayoub/gocker/internal/container"
 )
-
-// killTimeout bounds how long `rm -f` waits for a killed container to exit.
-const killTimeout = 5 * time.Second
 
 func newRmCmd() *cobra.Command {
 	var force bool
@@ -25,7 +20,7 @@ func newRmCmd() *cobra.Command {
 			return removeContainers(newStore(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args, force)
 		},
 	}
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Kill (SIGKILL) a running container before removing it")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Kill a running container (SIGKILL) before removing it")
 	return cmd
 }
 
@@ -47,28 +42,37 @@ func removeContainers(store *container.Store, out, errOut io.Writer, refs []stri
 	return nil
 }
 
+// removeContainer removes one container: a running one only with force
+// (shim.Stop without grace period), then shim.Cleanup releases what it
+// still holds on the host and the store forgets it. A container that
+// disappears meanwhile (e.g. its shim honoured --rm) counts as removed.
 func removeContainer(store *container.Store, ref string, force bool) error {
 	id, err := store.Resolve(ref)
 	if err != nil {
 		return err
 	}
 	st, err := store.LoadState(id)
-	if err != nil {
-		return err
+	if err == nil {
+		st, err = currentState(id, st)
 	}
-	if isUp(st) && container.ProcessAlive(st.Pid, st.PidStartTime) {
+	if errors.Is(err, container.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("remove container %s: %w", ref, err)
+	}
+	if isUp(st) {
 		if !force {
-			return fmt.Errorf("cannot remove running container %s: use rm -f to kill it first", ref)
+			return fmt.Errorf("cannot remove running container %s: stop it first or use -f", ref)
 		}
-		err := container.SignalProcess(st.Pid, st.PidStartTime, syscall.SIGKILL)
-		if err != nil && !errors.Is(err, container.ErrProcessGone) {
+		if err := shimStop(id, 0); err != nil && !errors.Is(err, container.ErrNotFound) {
 			return fmt.Errorf("kill container %s: %w", ref, err)
 		}
-		if !container.WaitProcessGone(st.Pid, st.PidStartTime, killTimeout) {
-			return fmt.Errorf("container %s still running %s after SIGKILL", ref, killTimeout)
-		}
 	}
-	if err := store.Delete(id); err != nil {
+	if err := shimCleanup(id); err != nil {
+		return fmt.Errorf("remove container %s: %w", ref, err)
+	}
+	if err := store.Delete(id); err != nil && !errors.Is(err, container.ErrNotFound) {
 		return fmt.Errorf("remove container %s: %w", ref, err)
 	}
 	return nil

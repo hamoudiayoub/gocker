@@ -118,8 +118,8 @@ func TestDevContents(t *testing.T) {
 }
 
 // TestContainerMounts checks the container's own mount table: exactly the
-// rootfs, /proc, /dev, /dev/pts, /dev/shm and a read-only /sys; nothing from
-// the host and no leftover old root.
+// rootfs, /proc, /dev, /dev/pts, /dev/shm, a read-only /sys and a read-only
+// /sys/fs/cgroup; nothing from the host and no leftover old root.
 func TestContainerMounts(t *testing.T) {
 	e := newEnv(t)
 	r := e.runProbe(nil, "cat", "/proc/self/mountinfo")
@@ -130,7 +130,10 @@ func TestContainerMounts(t *testing.T) {
 	for _, d := range []string{"null", "zero", "full", "random", "urandom", "tty"} {
 		devices["/dev/"+d] = true // bind-mounted when mknod is denied
 	}
-	want := map[string]bool{"/": true, "/proc": true, "/dev": true, "/dev/pts": true, "/dev/shm": true, "/sys": true}
+	want := map[string]bool{
+		"/": true, "/proc": true, "/dev": true, "/dev/pts": true, "/dev/shm": true, "/sys": true,
+		"/sys/fs/cgroup": true, // phase 2: the container's own cgroup2, read-only
+	}
 	got := map[string]bool{}
 	for _, line := range lines(r.stdout) {
 		f := strings.Fields(line)
@@ -143,8 +146,8 @@ func TestContainerMounts(t *testing.T) {
 		if !want[mp] && !devices[mp] {
 			t.Errorf("unexpected mount in the container: %s", line)
 		}
-		if mp == "/sys" && !slices.Contains(opts, "ro") {
-			t.Errorf("/sys is not read-only: %s", line)
+		if (mp == "/sys" || mp == "/sys/fs/cgroup") && !slices.Contains(opts, "ro") {
+			t.Errorf("%s is not read-only: %s", mp, line)
 		}
 	}
 	for mp := range want {

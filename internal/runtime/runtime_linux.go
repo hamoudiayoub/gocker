@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	goruntime "runtime"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -22,8 +23,9 @@ func start(opts StartOptions, namespaces bool) (*Process, error) {
 	}
 
 	attr := &syscall.SysProcAttr{}
+	intoCgroup := opts.CgroupDir != nil
 	if namespaces {
-		attr.Cloneflags = cloneFlags(cfg.NetworkMode)
+		attr.Cloneflags = cloneFlags(cfg.NetworkMode, intoCgroup)
 	}
 	if opts.CgroupDir != nil {
 		// clone3(CLONE_INTO_CGROUP): the child is born in the container
@@ -77,7 +79,7 @@ func start(opts StartOptions, namespaces bool) (*Process, error) {
 	// Keep the caller's environment (GOCKER_ROOT in particular): the child
 	// reloads config.json through paths. The container program never sees
 	// it: initproc execs with cfg.Env only.
-	cmd.Env = append(os.Environ(), InitEnv+"=1")
+	cmd.Env = childEnv(os.Environ(), namespaces && intoCgroup)
 	cmd.Stdin = opts.Stdin
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
@@ -100,14 +102,43 @@ func start(opts StartOptions, namespaces bool) (*Process, error) {
 	return &Process{pid: cmd.Process.Pid, cmd: cmd, syncW: syncW, errR: errR}, nil
 }
 
-// cloneFlags returns the namespaces created for a container.
-func cloneFlags(networkMode string) uintptr {
-	flags := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS |
-		unix.CLONE_NEWIPC | unix.CLONE_NEWCGROUP)
+// cloneFlags returns the namespaces created for a container by clone(2).
+//
+// CLONE_NEWCGROUP is left out when the child is born in its own cgroup
+// (intoCgroup): a cgroup namespace created by clone is rooted at the
+// caller's cgroup, not at the CLONE_INTO_CGROUP target, so init unshares it
+// itself once it runs in its cgroup (see UnshareCgroupEnv).
+func cloneFlags(networkMode string, intoCgroup bool) uintptr {
+	flags := uintptr(unix.CLONE_NEWPID | unix.CLONE_NEWNS | unix.CLONE_NEWUTS | unix.CLONE_NEWIPC)
+	if !intoCgroup {
+		flags |= unix.CLONE_NEWCGROUP
+	}
 	if networkMode != types.NetworkHost {
 		flags |= unix.CLONE_NEWNET
 	}
 	return flags
+}
+
+// childEnv returns the environment of the init child: the caller's
+// environment (GOCKER_ROOT in particular), without any inherited copy of
+// the runtime's own variables, plus InitEnv=1 and, when unshareCgroup is
+// set, UnshareCgroupEnv=1. Stale copies are dropped because the first
+// KEY= entry wins in the child: an inherited _GOCKER_INIT=0 would make init
+// refuse to run, an inherited _GOCKER_UNSHARE_CGROUPNS=1 would nest a
+// needless cgroup namespace.
+func childEnv(environ []string, unshareCgroup bool) []string {
+	env := make([]string, 0, len(environ)+2)
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, InitEnv+"=") || strings.HasPrefix(kv, UnshareCgroupEnv+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, InitEnv+"=1")
+	if unshareCgroup {
+		env = append(env, UnshareCgroupEnv+"=1")
+	}
+	return env
 }
 
 // statusCode converts the status of a reaped process to a shell-style code.
@@ -116,11 +147,13 @@ func statusCode(st *os.ProcessState) int {
 	if !ok {
 		return st.ExitCode()
 	}
-	return waitStatusCode(ws)
+	return WaitStatusCode(ws)
 }
 
-// waitStatusCode returns the exit code, or 128+N when killed by signal N.
-func waitStatusCode(ws syscall.WaitStatus) int {
+// WaitStatusCode converts a wait(2) status to a shell-style exit code: the
+// exit status, or 128+N when killed by signal N (-1 for a stopped or
+// continued process). initproc uses it for the --init exit status.
+func WaitStatusCode(ws syscall.WaitStatus) int {
 	switch {
 	case ws.Exited():
 		return ws.ExitStatus()

@@ -51,6 +51,17 @@ var (
 		fstype: "sysfs",
 		flags:  unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC,
 	}
+	// cgroupMount shows the container its own cgroup (memory.max, cpu.max,
+	// pids.max...), read-only. The kernel roots a cgroup2 mount at the root
+	// of the *mounting thread's* cgroup namespace (cgroup_init_fs_context
+	// takes current->nsproxy->cgroup_ns), so it must be mounted from the
+	// thread that owns the container's cgroup namespace.
+	cgroupMount = mountSpec{
+		source: "cgroup2",
+		dest:   "/sys/fs/cgroup",
+		fstype: "cgroup2",
+		flags:  unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC,
+	}
 )
 
 // roRemountFlags are applied to every mount of a read-only recursive bind

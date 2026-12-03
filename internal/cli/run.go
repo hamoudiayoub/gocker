@@ -16,34 +16,15 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/hamoudiayoub/gocker/internal/cgroups"
 	"github.com/hamoudiayoub/gocker/internal/container"
 	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/shim"
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // defaultPath is the container PATH when -e PATH=... is not given (Docker's default).
 const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-
-// Hooks replaced by tests: no unit test may create namespaces.
-var (
-	geteuid        = os.Geteuid
-	startContainer = func(opts runtime.StartOptions) (containerProcess, error) {
-		p, err := runtime.Start(opts)
-		if err != nil {
-			return nil, err
-		}
-		return p, nil
-	}
-)
-
-// containerProcess is the part of *runtime.Process used by run.
-type containerProcess interface {
-	Pid() int
-	Resume() error
-	Abort() error
-	Signal(os.Signal) error
-	Wait() (int, error)
-}
 
 // runOptions are the parsed flags and arguments of `gocker run`.
 type runOptions struct {
@@ -55,6 +36,12 @@ type runOptions struct {
 	network     string
 	autoRemove  bool
 	interactive bool
+	detach      bool
+	init        bool
+	memory      string
+	cpus        string
+	pidsLimit   int64
+	resources   types.Resources
 	args        []string
 }
 
@@ -64,11 +51,6 @@ var laterFlags = []struct {
 	name, short, phase string
 	isBool             bool
 }{
-	{"detach", "d", "phase 2", true},
-	{"memory", "m", "phase 2", false},
-	{"cpus", "", "phase 2", false},
-	{"pids-limit", "", "phase 2", false},
-	{"init", "", "phase 2", true},
 	{"publish", "p", "phase 4", false},
 	{"tty", "t", "phase 5", true},
 	{"volume", "v", "phase 5", false},
@@ -77,14 +59,19 @@ var laterFlags = []struct {
 
 func addRunFlags(fs *pflag.FlagSet, o *runOptions) {
 	fs.SetInterspersed(false) // flags after <cmd> belong to the command
-	fs.StringVar(&o.rootfs, "rootfs", "", "Host directory used as the container root filesystem (required in phase 1)")
+	fs.StringVar(&o.rootfs, "rootfs", "", "Host directory used as the container root filesystem (required until images arrive in phase 3)")
 	fs.StringVar(&o.name, "name", "", "Assign a name to the container")
 	fs.StringVar(&o.hostname, "hostname", "", "Container hostname (default: the short container ID)")
 	fs.StringArrayVarP(&o.env, "env", "e", nil, "Set an environment variable (KEY=VALUE, or KEY to copy the host value)")
 	fs.StringVarP(&o.workdir, "workdir", "w", "", "Working directory inside the container (absolute)")
 	fs.StringVar(&o.network, "network", types.NetworkNone, "Network mode: none or host")
+	fs.BoolVarP(&o.detach, "detach", "d", false, "Run the container in the background and print its ID")
 	fs.BoolVar(&o.autoRemove, "rm", false, "Remove the container when it exits")
-	fs.BoolVarP(&o.interactive, "interactive", "i", false, "Keep stdin attached to the container")
+	fs.BoolVarP(&o.interactive, "interactive", "i", false, "Keep stdin attached to the container (not with -d)")
+	fs.StringVarP(&o.memory, "memory", "m", "", "Memory limit, e.g. 256m or 1g (b, k, m, g; at least 6m; no swap)")
+	fs.StringVar(&o.cpus, "cpus", "", "CPU quota in CPUs, e.g. 0.5 or 2")
+	fs.Int64Var(&o.pidsLimit, "pids-limit", 0, "Maximum number of processes in the container (> 0)")
+	fs.BoolVar(&o.init, "init", false, "Keep an init as PID 1 that relays signals and reaps zombies")
 	for _, f := range laterFlags {
 		if f.isBool {
 			fs.BoolP(f.name, f.short, false, "not supported yet")
@@ -99,12 +86,17 @@ func newRunCmd(s streams) *cobra.Command {
 	o := &runOptions{}
 	cmd := &cobra.Command{
 		Use:   "run --rootfs <dir> [flags] <cmd> [args...]",
-		Short: "Run a command in a new container, in the foreground",
-		Long: "Run a command in a new container, in the foreground.\n\n" +
-			"Phase 1 only runs a host directory as the root filesystem (--rootfs);\n" +
-			"images arrive in phase 3. Flags after <cmd> are passed to the command.",
-		Example: "  gocker run --rootfs /tmp/alpine --hostname box /bin/sh -c 'hostname; ls /'",
-		Args:    cobra.ArbitraryArgs,
+		Short: "Run a command in a new container",
+		Long: "Run a command in a new container.\n\n" +
+			"In the foreground, gocker relays the container's output and signals and exits\n" +
+			"with its exit code (Ctrl-C three times kills it). With -d, a detached shim\n" +
+			"supervises the container and gocker prints its full ID. Either way the output\n" +
+			"is recorded for 'gocker logs'.\n\n" +
+			"The root filesystem is a host directory (--rootfs); images arrive in phase 3.\n" +
+			"Flags after <cmd> are passed to the command.",
+		Example: "  gocker run --rootfs /tmp/alpine --hostname box /bin/sh -c 'hostname; ls /'\n" +
+			"  gocker run -d --name web -m 256m --cpus 0.5 --pids-limit 64 --rootfs /tmp/alpine sleep 1000",
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := o.complete(cmd.Flags(), args); err != nil {
 				return newUsageError(cmd, err)
@@ -121,7 +113,13 @@ func newRunCmd(s streams) *cobra.Command {
 			if err != nil {
 				return newUsageError(cmd, err)
 			}
-			return runContainer(newStore(), cfg, o.name == "", o, s)
+			if err := createContainer(newStore(), cfg, o.name == ""); err != nil {
+				return err
+			}
+			if cfg.Detach {
+				return runDetached(cfg.ID, s)
+			}
+			return runForeground(cfg, s)
 		},
 	}
 	addRunFlags(cmd.Flags(), o)
@@ -158,6 +156,9 @@ func (o *runOptions) complete(fs *pflag.FlagSet, args []string) error {
 			return fmt.Errorf("%s is not supported yet (%s)", name, f.phase)
 		}
 	}
+	if o.detach && o.interactive {
+		return errors.New("-d/--detach and -i/--interactive cannot be used together: a detached container has no stdin")
+	}
 	if o.rootfs == "" {
 		if len(args) > 0 {
 			return errors.New("images arrive in phase 3; use --rootfs <dir>")
@@ -192,6 +193,35 @@ func (o *runOptions) complete(fs *pflag.FlagSet, args []string) error {
 			return fmt.Errorf("invalid working directory %q: it must be an absolute path", o.workdir)
 		}
 		o.workdir = path.Clean(o.workdir)
+	}
+	return o.completeResources(fs)
+}
+
+// completeResources parses -m, --cpus and --pids-limit into o.resources.
+func (o *runOptions) completeResources(fs *pflag.FlagSet) error {
+	o.resources = types.Resources{}
+	if fs.Changed("memory") {
+		v, err := cgroups.ParseMemory(o.memory)
+		if err != nil {
+			return fmt.Errorf("-m/--memory: %w", err) // "invalid memory limit ..."
+		}
+		o.resources.MemoryBytes = v
+	}
+	if fs.Changed("cpus") {
+		v, err := cgroups.ParseCPUs(o.cpus) // its errors name --cpus
+		if err != nil {
+			return err
+		}
+		if v <= 0 {
+			return fmt.Errorf("invalid --cpus value %q: must be greater than 0", o.cpus)
+		}
+		o.resources.NanoCPUs = v
+	}
+	if fs.Changed("pids-limit") {
+		if o.pidsLimit <= 0 {
+			return fmt.Errorf("invalid --pids-limit value %d: must be greater than 0", o.pidsLimit)
+		}
+		o.resources.PidsLimit = o.pidsLimit
 	}
 	return nil
 }
@@ -241,6 +271,10 @@ func (o *runOptions) buildConfig(now time.Time, lookup func(string) (string, boo
 		Hostname:    hostname,
 		NetworkMode: o.network,
 		Interactive: o.interactive,
+		Detach:      o.detach,
+		Init:        o.init,
+		AutoRemove:  o.autoRemove,
+		Resources:   o.resources,
 		CreatedAt:   now.UTC(),
 	}, nil
 }
@@ -310,142 +344,90 @@ func createContainer(store *container.Store, cfg *types.ContainerConfig, generat
 	}
 }
 
-// runContainer runs cfg in the foreground. The CLI plays the shim's role
-// (design §4): create → start (child blocked) → state running → resume →
-// forward signals while waiting → state stopped → optional removal.
-func runContainer(store *container.Store, cfg *types.ContainerConfig, generatedName bool, o *runOptions, s streams) error {
-	if err := createContainer(store, cfg, generatedName); err != nil {
+// runDetached hands the created container to a detached shim and prints
+// its full ID once it runs.
+func runDetached(id string, s streams) error {
+	if err := shimSpawn(id); err != nil {
 		return err
 	}
-	id := cfg.ID
-	warn := func(err error) {
-		if err != nil && !errors.Is(err, container.ErrNotFound) {
-			fmt.Fprintf(s.err, "gocker: warning: %v\n", err)
-		}
-	}
-	finish := func(code int, failure error) {
-		msg := ""
-		if failure != nil {
-			msg = failure.Error()
-		}
-		warn(markStopped(store, id, code, msg))
-		if o.autoRemove {
-			warn(store.Delete(id))
-		}
-	}
+	fmt.Fprintln(s.out, id)
+	return nil
+}
 
-	// Catch signals before the child exists so none is lost; they are
-	// forwarded once the container program runs.
+// runForeground runs the created container through shim.Run, which records
+// the state, writes container.log, cleans up and honours --rm. The CLI only
+// relays the terminal and the signals it receives.
+func runForeground(cfg *types.ContainerConfig, s streams) error {
+	// Catch signals before the container exists so none is lost; the shim
+	// forwards them once the container program runs.
 	sigCh := make(chan os.Signal, 32)
 	signal.Notify(sigCh, forwardedSignals...)
 	defer signal.Stop(sigCh)
 
+	fwd := make(chan os.Signal, 32)
+	stop := make(chan struct{})
+	relayed := make(chan struct{})
+	go func() {
+		relaySignals(sigCh, fwd, stop, s.err)
+		close(relayed)
+	}()
+
 	var stdin io.Reader
-	if o.interactive {
+	if cfg.Interactive {
 		stdin = s.in
 	}
-	proc, err := startContainer(runtime.StartOptions{Config: cfg, Stdin: stdin, Stdout: s.out, Stderr: s.err})
+	code, err := shimRun(shim.Options{ID: cfg.ID, Stdin: stdin, Stdout: s.out, Stderr: s.err, Signals: fwd})
+	close(stop)
+	<-relayed
+	return runResult(code, err)
+}
+
+// runResult turns the result of shim.Run into the error returned by the
+// run command: the container's exit code, an *runtime.InitError's code, or
+// 125 for any other failure (or the code shim.Run returned with its error,
+// when it is a valid one).
+func runResult(code int, err error) error {
 	if err != nil {
-		code, _ := exitStatus(err)
-		finish(code, err)
-		return fmt.Errorf("start container: %w", err)
-	}
-
-	pid, self := proc.Pid(), os.Getpid()
-	pidStart, _ := container.ProcessStartTime(pid)
-	selfStart, _ := container.ProcessStartTime(self)
-	if _, err := store.UpdateState(id, func(st *types.ContainerState) error {
-		st.Status = types.StatusRunning
-		st.Pid = pid
-		st.PidStartTime = pidStart
-		st.ShimPid = self
-		st.ShimStartTime = selfStart
-		st.StartedAt = time.Now().UTC()
-		st.ExitCode = nil
-		st.Error = ""
-		return nil
-	}); err != nil {
-		proc.Abort()
-		finish(exitCodeError, err)
-		return fmt.Errorf("mark container running: %w", err)
-	}
-
-	if err := proc.Resume(); err != nil {
-		reap(proc)
-		code, _ := exitStatus(err)
-		finish(code, err)
+		var ie *runtime.InitError
+		if errors.As(err, &ie) {
+			return err
+		}
+		if code > 0 && code < 256 {
+			return &exitError{code: code, err: err}
+		}
 		return err
 	}
-
-	code, err := waitForwarding(proc, sigCh, s.err)
-	if err != nil {
-		if code < 0 {
-			code = exitCodeError
-		}
-		err = fmt.Errorf("wait for container: %w", err)
-		finish(code, err)
-		return &exitError{code: code, err: err}
+	if code < 0 || code > 255 {
+		return &exitError{code: exitCodeError, err: fmt.Errorf("container exited with invalid status %d", code)}
 	}
-	finish(code, nil)
 	return &exitError{code: code}
 }
 
-// markStopped records the end of the container.
-func markStopped(store *container.Store, id string, code int, msg string) error {
-	_, err := store.UpdateState(id, func(st *types.ContainerState) error {
-		st.Status = types.StatusStopped
-		st.ExitCode = &code
-		st.Error = msg
-		st.FinishedAt = time.Now().UTC()
-		st.Pid, st.PidStartTime = 0, 0
-		st.ShimPid, st.ShimStartTime = 0, 0
-		return nil
-	})
-	return err
-}
-
-// reap collects a child whose setup failed, without blocking for long.
-func reap(proc containerProcess) {
-	done := make(chan struct{})
-	go func() {
-		proc.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
-}
-
-// waitForwarding waits for the container to exit while forwarding the
-// signals received by the CLI. PID 1 ignores signals it has no handler
-// for, so a third SIGINT sends SIGKILL as an escape hatch.
-func waitForwarding(proc containerProcess, sigCh <-chan os.Signal, stderr io.Writer) (int, error) {
-	type result struct {
-		code int
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		code, err := proc.Wait()
-		done <- result{code, err}
-	}()
+// relaySignals forwards the signals received on in to out until stop is
+// closed. PID 1 ignores the signals it has no handler for, so from the
+// third SIGINT on, SIGKILL is sent instead as an escape hatch.
+func relaySignals(in <-chan os.Signal, out chan<- os.Signal, stop <-chan struct{}, stderr io.Writer) {
 	interrupts := 0
 	for {
+		var sig os.Signal
 		select {
-		case r := <-done:
-			return r.code, r.err
-		case sig := <-sigCh:
-			if sig == os.Interrupt {
-				interrupts++
+		case <-stop:
+			return
+		case sig = <-in:
+		}
+		if sig == os.Interrupt {
+			interrupts++
+			if interrupts >= 3 {
 				if interrupts == 3 {
 					fmt.Fprintln(stderr, "gocker: got 3 interrupts, killing the container")
-					proc.Signal(syscall.SIGKILL)
-					continue
 				}
+				sig = syscall.SIGKILL
 			}
-			// The container may already be gone: errors are irrelevant.
-			proc.Signal(sig)
+		}
+		select {
+		case out <- sig:
+		case <-stop:
+			return
 		}
 	}
 }

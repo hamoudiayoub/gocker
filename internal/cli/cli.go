@@ -1,13 +1,17 @@
 // Package cli implements the gocker command line with cobra. It parses and
-// validates arguments, calls the engine packages and prints results; it holds
-// no system logic of its own.
+// validates arguments, calls the engine packages (container store, shim,
+// cgroups, logs) and prints results; it holds no system logic of its own.
+//
+// Commands: run (foreground through shim.Run, or -d through shim.Spawn), ps,
+// logs, stop, rm, stats and inspect.
 //
 // Exit codes follow Docker: `run` exits with the container's exit code;
 // errors of gocker itself and usage errors exit 125; a container program
-// that cannot be found or executed exits 127 or 126 (*runtime.InitError);
-// `rm` exits 1 when any container could not be removed.
+// that cannot be found or executed exits 127 or 126 (*runtime.InitError).
+// logs, stop, rm, stats and inspect exit 1 when a container cannot be found
+// or handled (stop, rm and inspect go on with the other containers first).
 //
-// PHASE 1 CONTRACT — owned by the "cli" track. cmd/gocker/main.go calls Execute.
+// PHASE 2 CONTRACT — owned by the "cli" track. cmd/gocker/main.go calls Execute.
 package cli
 
 import (
@@ -18,13 +22,29 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/hamoudiayoub/gocker/internal/cgroups"
 	"github.com/hamoudiayoub/gocker/internal/container"
 	"github.com/hamoudiayoub/gocker/internal/paths"
 	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/shim"
+	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 // exitCodeError is the exit code of gocker's own failures and usage errors.
 const exitCodeError = 125
+
+// Hooks replaced by unit tests: no unit test may start a container, signal
+// a process or touch /sys/fs/cgroup.
+var (
+	geteuid       = os.Geteuid
+	shimRun       = shim.Run
+	shimSpawn     = shim.Spawn
+	shimStop      = shim.Stop
+	shimReconcile = shim.Reconcile
+	shimCleanup   = shim.Cleanup
+	readStats     = func(id string) (*types.Stats, error) { return cgroups.Default().Stats(id) }
+	hostMemTotal  = readHostMemTotal
+)
 
 // Execute runs the root command and returns the process exit code. For
 // `run` in the foreground this is the container's exit code.
@@ -123,9 +143,32 @@ func newRootCmd(s streams) *cobra.Command {
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		return newUsageError(cmd, err)
 	})
-	root.AddCommand(newRunCmd(s), newPsCmd(), newRmCmd())
+	root.AddCommand(newRunCmd(s), newPsCmd(), newLogsCmd(), newStopCmd(), newRmCmd(),
+		newStatsCmd(), newInspectCmd())
 	return root
 }
 
 // newStore returns the container store under GOCKER_ROOT (or /var/lib/gocker).
 func newStore() *container.Store { return container.NewStore(paths.ContainersDir()) }
+
+// isUp reports whether a state says the container runs (possibly paused).
+func isUp(st *types.ContainerState) bool {
+	return st.Status == types.StatusRunning || st.Status == types.StatusPaused
+}
+
+// currentState returns st, or, when st says the container is up, the state
+// repaired by shim.Reconcile (its shim may have died). A container removed
+// meanwhile yields an error matching container.ErrNotFound.
+func currentState(id string, st *types.ContainerState) (*types.ContainerState, error) {
+	if !isUp(st) {
+		return st, nil
+	}
+	rst, err := shimReconcile(id)
+	if err != nil {
+		return nil, err
+	}
+	if rst == nil {
+		return st, nil
+	}
+	return rst, nil
+}

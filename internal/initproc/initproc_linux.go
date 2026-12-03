@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	goruntime "runtime"
 
 	"golang.org/x/sys/unix"
 
@@ -15,12 +16,30 @@ import (
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
+// init wires the main goroutine to the main thread in the init child, from
+// the start: unshare(CLONE_NEWCGROUP) only changes the calling thread, and
+// the cgroup2 mount, the final execve and the --init fork must all happen
+// in that thread's cgroup namespace (see the package comment). Locking this
+// early also starts Go's template thread while the process is still in a
+// known-good state, so threads created later never clone a modified one.
+//
+// Only the init child (InitEnv=1, which run requires anyway) is locked: the
+// CLI and the shim keep a free main goroutine.
+func init() {
+	if os.Getenv(runtime.InitEnv) == "1" {
+		goruntime.LockOSThread()
+	}
+}
+
 // hostSystem returns the real setup steps.
 func hostSystem() system {
 	return system{
 		loadConfig: func(id string) (*types.ContainerConfig, error) {
 			return container.NewStore(paths.ContainersDir()).LoadConfig(id)
 		},
+		// Only the calling thread moves to the new namespace: run checks
+		// that it is the main thread, the one locked by init().
+		unshareCgroupNS: func() error { return unix.Unshare(unix.CLONE_NEWCGROUP) },
 		// The UTS namespace was created by clone(CLONE_NEWUTS) for this
 		// whole process, so sethostname changes the container's hostname
 		// for every thread, and never the host's.
@@ -30,8 +49,9 @@ func hostSystem() system {
 	}
 }
 
-// run is Main without os.Exit: it returns the exit code on failure and does
-// not return at all when execve succeeds.
+// run is Main without os.Exit: it returns the exit code on failure (or, with
+// --init, the program's exit code) and does not return at all when execve
+// succeeds.
 func run(args []string, sys system) int {
 	if err := checkInvocation(args); err != nil {
 		fmt.Fprintf(os.Stderr, "gocker init: %v\n", err)
@@ -65,7 +85,18 @@ func run(args []string, sys system) int {
 	}
 	unix.Close(runtime.SyncFD)
 
-	return report(errPipe, setupAndExec(args[0], sys))
+	cfg, path, err := setup(args[0], sys)
+	if err != nil {
+		return report(errPipe, err)
+	}
+	if cfg.Init {
+		return runInit(errPipe, cfg, path)
+	}
+	// execve replaces the whole process, all Go threads included; the
+	// calling (main) thread keeps its namespaces. The container gets
+	// cfg.Env only, none of the host environment.
+	err = unix.Exec(path, cfg.Args, cfg.Env)
+	return report(errPipe, execError(path, err))
 }
 
 // report sends err to the parent and returns its exit code.
@@ -78,31 +109,46 @@ func report(errPipe io.Writer, err error) int {
 	return code
 }
 
-// setupAndExec configures the container from the inside and execs its
-// program. It only returns on failure.
-func setupAndExec(id string, sys system) (err error) {
+// setup configures the container from the inside and resolves its program:
+// cgroup namespace, config, hostname, lo, root filesystem, working
+// directory, PATH lookup. It returns the config and the program's path.
+func setup(id string, sys system) (cfg *types.ContainerConfig, path string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = failf(runtime.ExitSetupFailed, "init: panic: %v", r)
+			cfg, path, err = nil, "", failf(runtime.ExitSetupFailed, "init: panic: %v", r)
 		}
 	}()
 
-	cfg, err := sys.loadConfig(id)
+	// Every per-thread step below (unshare, the cgroup2 mount in
+	// rootfs.Setup, then execve or the --init fork) runs on this thread.
+	if tid, pid := unix.Gettid(), unix.Getpid(); tid != pid {
+		return nil, "", failf(runtime.ExitSetupFailed,
+			"init: running on thread %d, not on the main thread %d (initproc.Main must be called from main)", tid, pid)
+	}
+	// Born in its cgroup without CLONE_NEWCGROUP (see runtime.UnshareCgroupEnv):
+	// a namespace created now is rooted at the container's cgroup.
+	if os.Getenv(runtime.UnshareCgroupEnv) == "1" {
+		if err := sys.unshareCgroupNS(); err != nil {
+			return nil, "", failf(runtime.ExitSetupFailed, "unshare cgroup namespace: %w", err)
+		}
+	}
+
+	cfg, err = sys.loadConfig(id)
 	if err != nil {
-		return failf(runtime.ExitSetupFailed, "load config of container %s: %w", id, err)
+		return nil, "", failf(runtime.ExitSetupFailed, "load config of container %s: %w", id, err)
 	}
 	if len(cfg.Args) == 0 || cfg.Args[0] == "" {
-		return failf(runtime.ExitSetupFailed, "no command specified")
+		return nil, "", failf(runtime.ExitSetupFailed, "no command specified")
 	}
 
 	if cfg.Hostname != "" {
 		if err := sys.sethostname(cfg.Hostname); err != nil {
-			return failf(runtime.ExitSetupFailed, "sethostname %q: %w", cfg.Hostname, err)
+			return nil, "", failf(runtime.ExitSetupFailed, "sethostname %q: %w", cfg.Hostname, err)
 		}
 	}
 	if cfg.NetworkMode != types.NetworkHost {
 		if err := sys.loopbackUp(); err != nil {
-			return failf(runtime.ExitSetupFailed, "bring up lo: %w", err)
+			return nil, "", failf(runtime.ExitSetupFailed, "bring up lo: %w", err)
 		}
 	}
 
@@ -111,27 +157,25 @@ func setupAndExec(id string, sys system) (err error) {
 		rootfsPath = paths.ContainerMerged(id)
 	}
 	if err := sys.setupRootfs(cfg, rootfsPath); err != nil {
-		return failf(runtime.ExitSetupFailed, "rootfs %s: %w", rootfsPath, err)
+		return nil, "", failf(runtime.ExitSetupFailed, "rootfs %s: %w", rootfsPath, err)
 	}
 
 	// From here on, every path is inside the container root. cwd is shared
-	// by all Go threads (CLONE_FS), so this chdir holds for the execve.
+	// by all Go threads (CLONE_FS), so this chdir holds for the execve (and
+	// is inherited by the --init child).
 	wd := cfg.WorkingDir
 	if wd == "" {
 		wd = "/"
 	}
 	if err := os.Chdir(wd); err != nil {
-		return failf(runtime.ExitSetupFailed, "chdir to working directory %q: %w", wd, err)
+		return nil, "", failf(runtime.ExitSetupFailed, "chdir to working directory %q: %w", wd, err)
 	}
 
-	path, err := lookPath(cfg.Args[0], cfg.Env)
+	path, err = lookPath(cfg.Args[0], cfg.Env)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	// execve replaces the whole process, all Go threads included. The
-	// container gets cfg.Env only, none of the host environment.
-	err = unix.Exec(path, cfg.Args, cfg.Env)
-	return execError(path, err)
+	return cfg, path, nil
 }
 
 // execError turns a failed execve into a setupError with the shell's code.
