@@ -3,7 +3,17 @@
 // Start re-executes /proc/self/exe as "init <id>" inside new namespaces
 // (Cloneflags) and, when a cgroup is given, directly inside it (UseCgroupFD).
 // The child blocks on fd 3 until Resume writes the go signal; fd 4 is a
-// close-on-exec error pipe: EOF after Resume means execve succeeded.
+// close-on-exec error pipe: EOF after Resume means execve succeeded (or,
+// with --init, that init started the program and closed fd 4 itself).
+//
+// Cgroup namespace: clone(2) roots a new cgroup namespace at the cgroup of
+// the *caller* (kernel/cgroup/namespace.c copy_cgroup_ns uses current's
+// css_set, and copy_process calls copy_namespaces before cgroup_can_fork /
+// cgroup_post_fork move the child into its CLONE_INTO_CGROUP target). So
+// with a CgroupDir, CLONE_NEWCGROUP would make the container see paths like
+// "0::/../gocker/<id>". Like runc, Start then leaves CLONE_NEWCGROUP out and
+// sets UnshareCgroupEnv: init unshares the namespace itself once it runs in
+// its cgroup, so the container sees "0::/".
 //
 // The normal sequence is Start, host-side setup (state.json, network...),
 // then exactly one of Resume or Abort, then Wait:
@@ -38,6 +48,13 @@ import (
 // that initproc.Main refuses to run when invoked by hand.
 const InitEnv = "_GOCKER_INIT"
 
+// UnshareCgroupEnv is set to "1" in the environment of the init child when
+// it was created directly in its cgroup (StartOptions.CgroupDir) without
+// CLONE_NEWCGROUP: initproc must then unshare(CLONE_NEWCGROUP) itself, on
+// the thread that later mounts cgroup2 and execs, so that the namespace is
+// rooted at the container's cgroup. The container program never sees it.
+const UnshareCgroupEnv = "_GOCKER_UNSHARE_CGROUPNS"
+
 // selfExe is the binary re-executed as the init child.
 const selfExe = "/proc/self/exe"
 
@@ -51,7 +68,10 @@ type StartOptions struct {
 	// which reloads the full config from config.json.
 	Config *types.ContainerConfig
 	// CgroupDir is an O_DIRECTORY handle on the container cgroup. Nil means
-	// the child stays in the caller's cgroup (phase 1).
+	// the child stays in the caller's cgroup (phase 1) and gets its cgroup
+	// namespace from clone(CLONE_NEWCGROUP). Set, the child is born in it
+	// (clone3 CLONE_INTO_CGROUP) and init unshares its cgroup namespace
+	// itself (see the package comment).
 	CgroupDir *os.File
 	// Stdio of the container. When Config.TTY is true, all three must be the
 	// pty slave (*os.File); the child becomes a session leader with it as
@@ -108,6 +128,8 @@ type Process struct {
 // Start creates the child in new PID, mount, UTS, IPC and cgroup namespaces
 // (plus a network namespace unless NetworkMode is "host"). It returns once
 // the child exists; the child waits for Resume before configuring itself.
+// With a CgroupDir the cgroup namespace is created by the child after the
+// go signal instead (see the package comment).
 //
 // The child is always the leader of a new session (setsid). Without TTY it
 // has no controlling terminal: it is out of the caller's terminal job

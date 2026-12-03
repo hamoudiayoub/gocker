@@ -91,6 +91,9 @@ type ContainerConfig struct {
 	Detach bool `json:"detach,omitempty"`
 	// Init keeps gocker init as PID 1 to reap zombies and relay signals (--init, phase 2).
 	Init bool `json:"init,omitempty"`
+	// AutoRemove deletes the container once it has stopped (--rm). The
+	// supervisor (shim.Run, detached or in the foreground CLI) removes it.
+	AutoRemove bool `json:"autoRemove,omitempty"`
 
 	// NetworkMode is NetworkNone, NetworkHost or NetworkBridge.
 	NetworkMode string        `json:"networkMode"`

@@ -15,6 +15,8 @@ mechanisms are grouped so several agents can work on one phase in parallel.
 | 6 | Robustness and presentation | 9 | CI integration tests · leak and chaos tests · benchmarks, README | v1.0 |
 | 7 | Bonus | — | daemon + REST API · `gocker build` · rootless | v1.x |
 
+**Status:** Phase 1 done (v0.1), Phase 2 done (v0.2). Next: Phase 3.
+
 ## Phase 1 — Isolated process with its own root (v0.1)
 
 Goal: `gocker run --rootfs <dir> <cmd>` runs a command in the foreground in new

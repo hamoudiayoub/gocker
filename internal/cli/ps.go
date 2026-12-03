@@ -13,13 +13,6 @@ import (
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
-// errUnchanged aborts an UpdateState whose re-check found nothing to change.
-var errUnchanged = errors.New("state unchanged")
-
-// vanishedError is recorded when a running container's process disappeared
-// without anyone recording its exit.
-const vanishedError = "process vanished"
-
 func newPsCmd() *cobra.Command {
 	var all, quiet bool
 	cmd := &cobra.Command{
@@ -35,6 +28,9 @@ func newPsCmd() *cobra.Command {
 	return cmd
 }
 
+// listContainers prints the containers, newest first. Containers recorded
+// as running go through shim.Reconcile first, so that one whose shim died
+// shows as stopped.
 func listContainers(store *container.Store, out, errOut io.Writer, all, quiet bool, now time.Time) error {
 	list, err := store.List()
 	if err != nil {
@@ -42,13 +38,13 @@ func listContainers(store *container.Store, out, errOut io.Writer, all, quiet bo
 	}
 	var shown []container.Container
 	for _, c := range list {
-		st, err := reconcile(store, c, now)
-		if errors.Is(err, container.ErrNotFound) {
+		st, err := currentState(c.Config.ID, c.State)
+		switch {
+		case errors.Is(err, container.ErrNotFound):
 			continue // removed meanwhile
-		}
-		if err != nil {
-			fmt.Fprintf(errOut, "gocker: warning: %v\n", err)
-		} else {
+		case err != nil:
+			fmt.Fprintf(errOut, "gocker: warning: reconcile container %s: %v\n", shortID(c.Config.ID), err)
+		default:
 			c.State = st
 		}
 		if all || isUp(c.State) {
@@ -76,10 +72,6 @@ func listContainers(store *container.Store, out, errOut io.Writer, all, quiet bo
 	return w.Flush()
 }
 
-func isUp(st *types.ContainerState) bool {
-	return st.Status == types.StatusRunning || st.Status == types.StatusPaused
-}
-
 // imageColumn is the image reference, or the rootfs directory for --rootfs containers.
 func imageColumn(cfg *types.ContainerConfig) string {
 	if cfg.Image != "" {
@@ -93,40 +85,4 @@ func createdTime(c container.Container) time.Time {
 		return c.Config.CreatedAt
 	}
 	return c.State.CreatedAt
-}
-
-// isVanished reports whether a container marked running has lost its
-// process: the container init is gone (or its PID was reused) and so is the
-// process that would have recorded its exit (the foreground CLI in phase 1).
-func isVanished(st *types.ContainerState) bool {
-	if !isUp(st) || container.ProcessAlive(st.Pid, st.PidStartTime) {
-		return false
-	}
-	return st.ShimPid <= 0 || !container.ProcessAlive(st.ShimPid, st.ShimStartTime)
-}
-
-// reconcile marks a running container whose processes vanished as stopped
-// (minimal phase-1 reconciliation). It returns the up-to-date state.
-func reconcile(store *container.Store, c container.Container, now time.Time) (*types.ContainerState, error) {
-	if !isVanished(c.State) {
-		return c.State, nil
-	}
-	st, err := store.UpdateState(c.Config.ID, func(st *types.ContainerState) error {
-		if !isVanished(st) { // re-check under the lock
-			return errUnchanged
-		}
-		st.Status = types.StatusStopped
-		st.Error = vanishedError
-		st.FinishedAt = now.UTC()
-		st.Pid, st.PidStartTime = 0, 0
-		st.ShimPid, st.ShimStartTime = 0, 0
-		return nil
-	})
-	if errors.Is(err, errUnchanged) {
-		return store.LoadState(c.Config.ID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reconcile container %s: %w", shortID(c.Config.ID), err)
-	}
-	return st, nil
 }

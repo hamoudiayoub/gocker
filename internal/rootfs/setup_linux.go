@@ -38,6 +38,9 @@ func setup(cfg *types.ContainerConfig, rootfsPath string) error {
 	if err := mountSys(root, cfg.NetworkMode); err != nil {
 		return err
 	}
+	if err := mountCgroup(root); err != nil {
+		return err
+	}
 	if err := mountEtcFiles(root, cfg); err != nil {
 		return err
 	}
@@ -144,6 +147,23 @@ func mountSys(root, networkMode string) error {
 		return fmt.Errorf("mount /sys (sysfs) on %s: %v; host /sys fallback: %w", target, err, berr)
 	}
 	return nil
+}
+
+// mountCgroup mounts cgroup2 read-only on /sys/fs/cgroup, over the empty
+// directory sysfs provides (or over the host's cgroup mount in the host /sys
+// fallback). The calling thread must be in the container's cgroup namespace:
+// the mount then shows the container's cgroup as its root.
+//
+// A failure is fatal (exit 125), like for /proc and /sys, and like runc: a
+// kernel with cgroup namespaces (4.6+) always has cgroup2 (4.5+), and init
+// runs as real root in the initial user namespace, so the mount only fails
+// on a broken system. Silently leaving /sys/fs/cgroup empty would mislead
+// programs that size themselves from memory.max or cpu.max (JVM, Go's
+// GOMAXPROCS). Rootless mode (phase 7) will need runc's fallback: on
+// EPERM/EBUSY, bind-mount the container's cgroup directory instead.
+func mountCgroup(root string) error {
+	_, err := mountInRoot(root, cgroupMount)
+	return err
 }
 
 // bindReadOnly bind-mounts src recursively on target, then remounts target

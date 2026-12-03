@@ -2,8 +2,9 @@ package cli
 
 import (
 	"bytes"
-	"os"
-	"os/exec"
+	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,48 +14,9 @@ import (
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
-// deadPid returns the PID of a child that has exited and been reaped.
-func deadPid(t *testing.T) int {
-	t.Helper()
-	cmd := exec.Command("true")
-	if err := cmd.Run(); err != nil {
-		t.Skipf("cannot run true: %v", err)
-	}
-	return cmd.Process.Pid
-}
-
-func selfStart(t *testing.T) uint64 {
-	t.Helper()
-	st, err := container.ProcessStartTime(os.Getpid())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return st
-}
-
-// addContainer stores a container with the given name and id prefix, then
-// applies mutate to its state.
-func addContainer(t *testing.T, store *container.Store, id, name string, created time.Time, args []string, mutate func(*types.ContainerState)) {
-	t.Helper()
-	if len(id) < 64 {
-		id += strings.Repeat("0", 64-len(id))
-	}
-	cfg := &types.ContainerConfig{
-		ID: id, Name: name, RootfsDir: "/tmp/alpine", Args: args,
-		Hostname: id[:12], NetworkMode: types.NetworkNone, CreatedAt: created,
-	}
-	if _, err := store.Create(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if mutate != nil {
-		if _, err := store.UpdateState(id, func(st *types.ContainerState) error { mutate(st); return nil }); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestPs(t *testing.T) {
 	store := setRoot(t)
+	f := installFakeShim(t)
 	now := time.Now().UTC().Truncate(time.Second)
 	zero := 0
 	addContainer(t, store, "aaaa", "created_one", now.Add(-4*time.Hour), []string{"true"}, nil)
@@ -65,45 +27,65 @@ func TestPs(t *testing.T) {
 	})
 	addContainer(t, store, "cccc", "running_one", now.Add(-10*time.Minute), []string{"sleep", "1000"}, func(st *types.ContainerState) {
 		st.Status = types.StatusRunning
-		st.Pid = os.Getpid()
-		st.PidStartTime = selfStart(t)
+		st.Pid = 4242
 		st.StartedAt = now.Add(-3 * time.Minute)
 	})
-	dead := deadPid(t)
-	addContainer(t, store, "dddd", "vanished_one", now.Add(-5*time.Second), []string{"top"}, func(st *types.ContainerState) {
+	addContainer(t, store, "dddd", "shim_died", now.Add(-5*time.Second), []string{"top"}, func(st *types.ContainerState) {
 		st.Status = types.StatusRunning
-		st.Pid = dead
+		st.Pid = 4343
 		st.StartedAt = now.Add(-5 * time.Second)
 	})
-	// Container process gone but its shim (here: this test) still alive: the
-	// shim records the exit itself, so ps must not touch it.
-	addContainer(t, store, "eeee", "exiting_one", now.Add(-time.Minute), []string{"true"}, func(st *types.ContainerState) {
+	addContainer(t, store, "eeee", "unreadable", now.Add(-time.Minute), []string{"true"}, func(st *types.ContainerState) {
 		st.Status = types.StatusRunning
-		st.Pid = dead
-		st.ShimPid = os.Getpid()
-		st.ShimStartTime = selfStart(t)
 		st.StartedAt = now.Add(-time.Minute)
 	})
+	addContainer(t, store, "ffff", "vanishing", now.Add(-time.Second), []string{"true"}, running)
+	f.reconcile = func(id string) (*types.ContainerState, error) {
+		switch id[:4] {
+		case "dddd": // its shim died: Reconcile records the stop
+			return store.UpdateState(id, func(st *types.ContainerState) error {
+				st.Status = types.StatusStopped
+				st.ExitCode = nil
+				st.Error = "shim died"
+				st.FinishedAt = now.Add(-time.Second)
+				return nil
+			})
+		case "eeee":
+			return nil, errors.New("permission denied")
+		case "ffff": // removed meanwhile
+			return nil, fmt.Errorf("load: %w", container.ErrNotFound)
+		}
+		return store.LoadState(id)
+	}
 
 	var out, errb bytes.Buffer
 	if err := listContainers(store, &out, &errb, true, false, now); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("ps -a:\n%s", out.String())
+	// Only containers recorded as running are reconciled.
+	rec := f.reconciledIDs()
+	if len(rec) != 4 {
+		t.Errorf("reconciled %d containers, want the 4 running ones", len(rec))
+	}
+	for _, id := range rec {
+		if p := id[:4]; p == "aaaa" || p == "bbbb" {
+			t.Errorf("reconciled the non-running container %s", p)
+		}
+	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
 	if len(lines) != 6 {
 		t.Fatalf("ps -a printed %d lines:\n%s", len(lines), out.String())
 	}
-	header := strings.Fields(lines[0])
-	if strings.Join(header, " ") != "CONTAINER ID IMAGE COMMAND CREATED STATUS NAMES" {
+	if strings.Join(strings.Fields(lines[0]), " ") != "CONTAINER ID IMAGE COMMAND CREATED STATUS NAMES" {
 		t.Errorf("header = %q", lines[0])
 	}
 	// Columns are aligned: every row has NAMES at the header's NAMES offset
 	// (counted in runes: tabwriter pads "…" as one character).
 	namesCol := utf8.RuneCountInString(lines[0][:strings.Index(lines[0], "NAMES")])
 	wantRows := []struct{ id, name, status, created, command string }{
-		{"dddd00000000", "vanished_one", "Exited (unknown) Less than a second ago", "5 seconds ago", `"top"`},
-		{"eeee00000000", "exiting_one", "Up About a minute", "About a minute ago", `"true"`},
+		{"dddd00000000", "shim_died", "Exited (unknown) 1 second ago", "5 seconds ago", `"top"`},
+		{"eeee00000000", "unreadable", "Up About a minute", "About a minute ago", `"true"`},
 		{"cccc00000000", "running_one", "Up 3 minutes", "10 minutes ago", `"sleep 1000"`},
 		{"bbbb00000000", "exited_one", "Exited (0) 2 minutes ago", "3 hours ago", `"/bin/sh -c echo $$;…"`},
 		{"aaaa00000000", "created_one", "Created", "4 hours ago", `"true"`},
@@ -122,25 +104,13 @@ func TestPs(t *testing.T) {
 			t.Errorf("row %d NAMES column = %q, want %q", i, got, w.name)
 		}
 	}
-	if errb.Len() != 0 {
-		t.Errorf("stderr: %s", errb.String())
-	}
-
-	// Reconciliation was persisted.
-	st, err := store.LoadState("dddd" + strings.Repeat("0", 60))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Status != types.StatusStopped || st.Error != "process vanished" || st.Pid != 0 || st.FinishedAt.IsZero() {
-		t.Errorf("vanished container state = %+v", st)
-	}
-	st, _ = store.LoadState("eeee" + strings.Repeat("0", 60))
-	if st.Status != types.StatusRunning {
-		t.Errorf("container with a live shim reconciled: %+v", st)
+	if !strings.Contains(errb.String(), "gocker: warning: reconcile container eeee00000000: permission denied") {
+		t.Errorf("stderr %q", errb.String())
 	}
 
 	// Default: running containers only.
 	out.Reset()
+	errb.Reset()
 	if err := listContainers(store, &out, &errb, false, false, now); err != nil {
 		t.Fatal(err)
 	}
@@ -150,9 +120,9 @@ func TestPs(t *testing.T) {
 	}
 
 	// -q through the real command, with and without -a.
-	code, stdout, stderr := runCLI("ps", "-a", "-q")
+	code, stdout, _ := runCLI("ps", "-a", "-q")
 	if code != 0 || stdout != "dddd00000000\neeee00000000\ncccc00000000\nbbbb00000000\naaaa00000000\n" {
-		t.Errorf("ps -a -q: code %d, stdout %q, stderr %q", code, stdout, stderr)
+		t.Errorf("ps -a -q: code %d, stdout %q", code, stdout)
 	}
 	code, stdout, _ = runCLI("ps", "-q")
 	if code != 0 || stdout != "eeee00000000\ncccc00000000\n" {
@@ -162,6 +132,7 @@ func TestPs(t *testing.T) {
 
 func TestPsEmpty(t *testing.T) {
 	setRoot(t)
+	installFakeShim(t)
 	code, stdout, stderr := runCLI("ps", "-a")
 	if code != 0 || strings.TrimSpace(stdout) != "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   NAMES" || stderr != "" {
 		t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
@@ -170,36 +141,39 @@ func TestPsEmpty(t *testing.T) {
 
 func TestRm(t *testing.T) {
 	store := setRoot(t)
+	f := installFakeShim(t)
 	now := time.Now()
-	zero := 0
-	stopped := func(st *types.ContainerState) {
-		st.Status = types.StatusStopped
-		st.ExitCode = &zero
+	one := addContainer(t, store, "a1", "one", now, []string{"true"}, stoppedWith(0))
+	two := addContainer(t, store, "a2", "two", now, []string{"true"}, stoppedWith(1))
+	three := addContainer(t, store, "b1", "three", now, []string{"true"}, nil)
+	alive := addContainer(t, store, "c1", "alive", now, []string{"true"}, running)
+	dead := addContainer(t, store, "d1", "dead_shim", now, []string{"true"}, running)
+	f.reconcile = func(id string) (*types.ContainerState, error) {
+		if id == dead { // its shim died: Reconcile stops it
+			return store.UpdateState(id, func(st *types.ContainerState) error {
+				st.Status = types.StatusStopped
+				return nil
+			})
+		}
+		return store.LoadState(id)
 	}
-	addContainer(t, store, "a1", "one", now, []string{"true"}, stopped)
-	addContainer(t, store, "a2", "two", now, []string{"true"}, stopped)
-	addContainer(t, store, "b1", "three", now, []string{"true"}, nil)
-	addContainer(t, store, "c1", "alive", now, []string{"true"}, func(st *types.ContainerState) {
-		st.Status = types.StatusRunning
-		st.Pid = os.Getpid()
-		st.PidStartTime = selfStart(t)
-	})
-	dead := deadPid(t)
-	addContainer(t, store, "d1", "gone", now, []string{"true"}, func(st *types.ContainerState) {
-		st.Status = types.StatusRunning
-		st.Pid = dead
-	})
 
-	// Name, unique prefix, created container, vanished process, missing ref.
-	code, stdout, stderr := runCLI("rm", "one", "a2", "nope", "b1", "gone")
+	// Name, unique prefix, created container, dead shim, missing ref.
+	code, stdout, stderr := runCLI("rm", "one", "a2", "nope", "b1", "dead_shim")
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
-	if stdout != "one\na2\nb1\ngone\n" {
+	if stdout != "one\na2\nb1\ndead_shim\n" {
 		t.Errorf("stdout = %q", stdout)
 	}
-	if !strings.Contains(stderr, "gocker: no such container: nope\n") {
+	if stderr != "gocker: no such container: nope\n" {
 		t.Errorf("stderr = %q", stderr)
+	}
+	if want := []string{one, two, three, dead}; !reflect.DeepEqual(f.cleaned, want) {
+		t.Errorf("cleaned %q, want %q", f.cleaned, want)
+	}
+	if len(f.stops) != 0 {
+		t.Errorf("stopped %v without -f", f.stops)
 	}
 	list, _ := store.List()
 	if len(list) != 1 || list[0].Config.Name != "alive" {
@@ -208,43 +182,104 @@ func TestRm(t *testing.T) {
 
 	// A running container needs -f.
 	code, stdout, stderr = runCLI("rm", "alive")
-	if code != 1 || stdout != "" || !strings.Contains(stderr, "cannot remove running container alive") {
+	if code != 1 || stdout != "" || stderr != "gocker: cannot remove running container alive: stop it first or use -f\n" {
 		t.Errorf("rm running: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	if _, err := store.Resolve("alive"); err != nil {
-		t.Errorf("running container removed without -f: %v", err)
+	if _, err := store.Resolve("alive"); err != nil || len(f.stops) != 0 {
+		t.Errorf("running container touched without -f: %v, stops %v", err, f.stops)
 	}
-	// Ambiguity is reported.
-	addContainer(t, store, "c2", "alive2", now, []string{"true"}, stopped)
-	if _, _, stderr := runCLI("rm", "c"); !strings.Contains(stderr, "ambiguous") {
-		t.Errorf("rm ambiguous prefix: stderr %q", stderr)
-	}
-}
 
-func TestRmForceKills(t *testing.T) {
-	store := setRoot(t)
-	sleep := exec.Command("sleep", "30")
-	if err := sleep.Start(); err != nil {
-		t.Skipf("cannot start sleep: %v", err)
+	// -f: shim.Stop without grace period, Cleanup, then the store.
+	f.cleaned = nil
+	code, stdout, stderr = runCLI("rm", "-f", "alive")
+	if code != 0 || stdout != "alive\n" || stderr != "" {
+		t.Errorf("rm -f: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	defer sleep.Process.Kill()
-	start, err := container.ProcessStartTime(sleep.Process.Pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	addContainer(t, store, "f1", "victim", time.Now(), []string{"sleep", "30"}, func(st *types.ContainerState) {
-		st.Status = types.StatusRunning
-		st.Pid = sleep.Process.Pid
-		st.PidStartTime = start
-	})
-	code, stdout, stderr := runCLI("rm", "-f", "victim")
-	if code != 0 || stdout != "victim\n" || stderr != "" {
-		t.Fatalf("rm -f: code %d, stdout %q, stderr %q", code, stdout, stderr)
-	}
-	if err := sleep.Wait(); err == nil || !strings.Contains(err.Error(), "killed") {
-		t.Errorf("sleep exit: %v, want killed", err)
+	if !reflect.DeepEqual(f.stops, []stopCall{{alive, 0}}) || !reflect.DeepEqual(f.cleaned, []string{alive}) {
+		t.Errorf("stops %v, cleaned %q", f.stops, f.cleaned)
 	}
 	if list, _ := store.List(); len(list) != 0 {
 		t.Errorf("%d containers left", len(list))
+	}
+
+	// Ambiguity is reported.
+	addContainer(t, store, "e1", "x1", now, []string{"true"}, stoppedWith(0))
+	addContainer(t, store, "e2", "x2", now, []string{"true"}, stoppedWith(0))
+	if code, _, stderr := runCLI("rm", "e"); code != 1 || !strings.Contains(stderr, "ambiguous") {
+		t.Errorf("rm ambiguous prefix: code %d, stderr %q", code, stderr)
+	}
+}
+
+func TestRmFailures(t *testing.T) {
+	store := setRoot(t)
+	f := installFakeShim(t)
+	now := time.Now()
+	victim := addContainer(t, store, "a1", "victim", now, []string{"true"}, running)
+	addContainer(t, store, "b1", "busy", now, []string{"true"}, stoppedWith(0))
+
+	f.stopErr[victim] = errors.New("cgroup.kill: permission denied")
+	code, stdout, stderr := runCLI("rm", "-f", "victim")
+	if code != 1 || stdout != "" || stderr != "gocker: kill container victim: cgroup.kill: permission denied\n" {
+		t.Errorf("stop failure: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if len(f.cleaned) != 0 {
+		t.Errorf("cleaned %q after a failed stop", f.cleaned)
+	}
+
+	// A failed Cleanup keeps the container, so that rm can be retried.
+	f.cleanupErr = errors.New("destroy cgroup: device or resource busy")
+	code, stdout, stderr = runCLI("rm", "busy")
+	if code != 1 || stdout != "" || stderr != "gocker: remove container busy: destroy cgroup: device or resource busy\n" {
+		t.Errorf("cleanup failure: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if list, _ := store.List(); len(list) != 2 {
+		t.Errorf("%d containers left, want 2", len(list))
+	}
+
+	// A container removed by its own shim (--rm) while being stopped is gone: success.
+	f.cleanupErr = nil
+	delete(f.stopErr, victim)
+	f.reconcile = func(id string) (*types.ContainerState, error) { return store.LoadState(id) }
+	shimStop = func(id string, timeout time.Duration) error { return store.Delete(id) }
+	code, stdout, stderr = runCLI("rm", "-f", "victim")
+	if code != 0 || stdout != "victim\n" || stderr != "" {
+		t.Errorf("auto-removed: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+func TestStop(t *testing.T) {
+	store := setRoot(t)
+	f := installFakeShim(t)
+	now := time.Now()
+	a := addContainer(t, store, "a1", "web", now, []string{"true"}, running)
+	b := addContainer(t, store, "b1", "db", now, []string{"true"}, stoppedWith(0))
+
+	code, stdout, stderr := runCLI("stop", "-t", "3", "web", "nope", "b1")
+	if code != 1 || stdout != "web\nb1\n" || stderr != "gocker: no such container: nope\n" {
+		t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if want := []stopCall{{a, 3 * time.Second}, {b, 3 * time.Second}}; !reflect.DeepEqual(f.stops, want) {
+		t.Errorf("stops %v, want %v", f.stops, want)
+	}
+
+	f.stops = nil
+	if code, stdout, _ := runCLI("stop", "web"); code != 0 || stdout != "web\n" {
+		t.Errorf("default: code %d, stdout %q", code, stdout)
+	}
+	if code, _, _ := runCLI("stop", "--time", "0", "web"); code != 0 {
+		t.Errorf("--time 0: code %d", code)
+	}
+	if want := []stopCall{{a, 10 * time.Second}, {a, 0}}; !reflect.DeepEqual(f.stops, want) {
+		t.Errorf("stops %v, want %v", f.stops, want)
+	}
+
+	f.stopErr[a] = errors.New("timed out")
+	code, stdout, stderr = runCLI("stop", "web")
+	if code != 1 || stdout != "" || stderr != "gocker: stop container web: timed out\n" {
+		t.Errorf("failure: code %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	code, _, stderr = runCLI("stop", "-t", "-1", "web")
+	if code != 125 || !strings.Contains(stderr, "invalid --time -1") {
+		t.Errorf("negative time: code %d, stderr %q", code, stderr)
 	}
 }
