@@ -45,7 +45,13 @@ jobs:
       # their own process: they expect root, like the integration tests.
       # Only ever run on a disposable runner.
       - name: Unit tests (root)
-        run: sudo -E env "PATH=$PATH" go test -count=1 ./...
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" go test -count=1 -v ./... 2>&1 | tee unit.log | grep -E '^(ok|FAIL|---|panic)' || exit 1
+
+      - name: Annotate unit test failures
+        if: failure()
+        run: bash scripts/ci-annotate.sh unit.log
 
       # The runner has Docker, whose iptables rules drop forwarded traffic
       # (FORWARD policy DROP) and, with br_netfilter, even traffic between
@@ -61,4 +67,10 @@ jobs:
       # Docker Hub tests stay off (GOCKER_IT_HUB unset): shared runner IPs hit
       # the anonymous pull rate limit.
       - name: Integration tests (root)
-        run: sudo -E env "PATH=$PATH" go test -tags integration -count=1 -timeout 35m -v ./test/integration/...
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" go test -tags integration -count=1 -timeout 35m -v ./test/integration/... 2>&1 | tee integration.log | grep -E '^(ok|FAIL|--- |panic)'
+
+      - name: Annotate integration test failures
+        if: failure()
+        run: bash scripts/ci-annotate.sh integration.log
