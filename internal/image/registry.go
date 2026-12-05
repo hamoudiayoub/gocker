@@ -291,6 +291,21 @@ func parseChallenge(h string) (scheme string, params map[string]string) {
 // statusError turns a non-200 response into an error and closes it. what
 // names the object asked for ("manifest for alpine:nope", "blob sha256:...").
 func (r *registry) statusError(resp *http.Response, what string) error {
+	return &statusErr{code: resp.StatusCode, err: r.statusMessage(resp, what)}
+}
+
+// statusErr is a registry answer other than 200, with its HTTP status code
+// (used to decide whether a download is worth retrying).
+type statusErr struct {
+	code int
+	err  error
+}
+
+func (e *statusErr) Error() string { return e.err.Error() }
+func (e *statusErr) Unwrap() error { return e.err }
+
+// statusMessage builds the error message of statusError.
+func (r *registry) statusMessage(resp *http.Response, what string) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 	resp.Body.Close()
 	detail := errorDetail(resp.StatusCode, body)

@@ -161,6 +161,7 @@ func newRootCmd(s streams) *cobra.Command {
 		newStopCmd(), newRmCmd(), newStatsCmd(), newInspectCmd(),
 		newExecCmd(s),   // phase 5, exec.go ("exec" track)
 		newVolumeCmd(s), // phase 5, volume.go ("volumes" track)
+		newVersionCmd(s),
 	)
 	return root
 }

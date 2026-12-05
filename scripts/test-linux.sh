@@ -51,7 +51,7 @@ for imp in "${imps[@]}"; do
 		fail=1
 		continue
 	fi
-	if ! wsl -d "$distro" --cd "$wsl_root/$rel" -- "$wsl_root/$bin" -test.count=1 "${extra[@]}"; then
+	if ! wsl -d "$distro" --cd "$wsl_root/$rel" --exec "$wsl_root/$bin" -test.count=1 "${extra[@]}"; then
 		fail=1
 	fi
 done

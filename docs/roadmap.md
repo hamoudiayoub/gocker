@@ -15,8 +15,8 @@ mechanisms are grouped so several agents can work on one phase in parallel.
 | 6 | Robustness and presentation | 9 | CI integration tests · leak and chaos tests · benchmarks, README | v1.0 |
 | 7 | Bonus | — | daemon + REST API · `gocker build` · rootless | v1.x |
 
-**Status:** Phases 1–5 done: v0.1, v0.2, then v0.5 (phases 3, 4 and 5 were verified
-and landed together). Next: Phase 6.
+**Status:** Phases 1–6 done: v0.1, v0.2, v0.5 (phases 3, 4 and 5 were verified and
+landed together), v1.0. Next: Phase 7 (bonus).
 
 ## Phase 1 — Isolated process with its own root (v0.1)
 

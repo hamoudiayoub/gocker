@@ -397,6 +397,30 @@ func TestConcurrentUpdateState(t *testing.T) {
 	assertNoTempFiles(t, paths.ContainerDir(cfg.ID))
 }
 
+// TestCreateKilledMidwayLeavesNothing simulates a Create killed before its
+// final rename: the hidden directory is invisible to List and Resolve, and
+// the next Create removes it.
+func TestCreateKilledMidwayLeavesNothing(t *testing.T) {
+	s := newTestStore(t)
+	cfg := testConfig(t, "", "first", time.Now())
+	mustCreate(t, s, cfg)
+	leftover := filepath.Join(paths.ContainersDir(), createPrefix+"deadbeef0000-123")
+	if err := os.MkdirAll(leftover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(leftover, configFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.List()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("List = %d containers, %v; want only the complete one", len(list), err)
+	}
+	mustCreate(t, s, testConfig(t, "", "second", time.Now()))
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Errorf("the next Create must remove %s, stat: %v", leftover, err)
+	}
+}
+
 func TestAtomicWriteLeavesNoTempFiles(t *testing.T) {
 	s := newTestStore(t)
 	cfg := testConfig(t, "", "atomic", time.Now())

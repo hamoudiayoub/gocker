@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,6 +383,9 @@ func TestRunImageDockerHub(t *testing.T) {
 		{"python:3.12-slim", []string{"python", "-c", "print(1)"}, "1"},
 		{"redis:7-alpine", []string{"redis-server", "--version"}, "Redis server v=7."},
 		{"nginx:alpine", []string{"nginx", "-v"}, "nginx version: nginx/"},
+		// Phase 6 compatibility matrix: a glibc distribution and a database.
+		{"debian:bookworm-slim", []string{"cat", "/etc/debian_version"}, "12."},
+		{"postgres:16-alpine", []string{"postgres", "--version"}, "postgres (PostgreSQL) 16"},
 	} {
 		t.Run(tc.image, func(t *testing.T) {
 			se := &env{t: t, rootfs: e.rootfs, root: e.root} // same state, subtest's t
@@ -394,7 +399,44 @@ func TestRunImageDockerHub(t *testing.T) {
 		})
 	}
 	e.checkContainersDirEmpty()
-	if r := e.mustRun("images"); len(lines(r.stdout)) != 6 {
-		t.Errorf("images: want 5 images\n%s", r)
+	if r := e.mustRun("images"); len(lines(r.stdout)) != 8 {
+		t.Errorf("images: want 7 images\n%s", r)
+	}
+}
+
+// TestRunNginxServesPublishedPort is the phase 4 demo on a real image:
+// nginx in the background, its port 80 published on the host, reached from
+// the host through 127.0.0.1, then stopped gracefully with its StopSignal
+// (SIGQUIT). Needs Internet access: set GOCKER_IT_HUB=1.
+func TestRunNginxServesPublishedPort(t *testing.T) {
+	if os.Getenv("GOCKER_IT_HUB") != "1" {
+		t.Skip("Docker Hub demo: set GOCKER_IT_HUB=1 (needs Internet access)")
+	}
+	e := newEnv(t)
+	if r := riGockerLong(e, 10*time.Minute, "pull", "nginx:alpine"); r.code != 0 {
+		t.Fatalf("pull nginx:alpine: want exit 0\n%s", r)
+	}
+	id := strings.TrimSpace(e.mustRun("run", "-d", "-p", "18088:80", "nginx:alpine").stdout)
+	t.Cleanup(func() { e.gocker("", "rm", "-f", id) })
+
+	var body string
+	client := &http.Client{Timeout: 2 * time.Second}
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		resp, err := client.Get("http://127.0.0.1:18088/")
+		if err != nil {
+			continue
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		body = string(b)
+		break
+	}
+	if !strings.Contains(body, "Welcome to nginx") {
+		t.Fatalf("GET http://127.0.0.1:18088/ did not reach nginx, body %q\n%s", body, e.gocker("", "logs", id))
+	}
+	start := time.Now()
+	e.mustRun("stop", id)
+	if d := time.Since(start); d > 8*time.Second {
+		t.Errorf("stop took %v: nginx should stop gracefully on its StopSignal (SIGQUIT)", d)
 	}
 }

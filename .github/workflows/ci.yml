@@ -2,16 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master, main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -29,16 +31,34 @@ jobs:
           fi
 
       - name: Build
-        run: go build ./...
+        run: |
+          go build ./...
+          GOOS=linux GOARCH=arm64 go build ./...
+          GOOS=windows go build ./...
 
       - name: Vet
         run: |
           go vet ./...
           go vet -tags integration ./test/integration/...
 
-      - name: Unit tests
-        run: go test -count=1 ./...
+      # Some unit tests create device nodes, xattrs and real namespaces of
+      # their own process: they expect root, like the integration tests.
+      # Only ever run on a disposable runner.
+      - name: Unit tests (root)
+        run: sudo -E env "PATH=$PATH" go test -count=1 ./...
 
-      # Root, namespaces and mounts: only ever run on a disposable runner.
+      # The runner has Docker, whose iptables rules drop forwarded traffic
+      # (FORWARD policy DROP) and, with br_netfilter, even traffic between
+      # two ports of a bridge. An accept in gocker's own nftables table cannot
+      # override another table's drop, so let forwarded traffic through.
+      - name: Network setup for containers
+        run: |
+          sudo iptables -P FORWARD ACCEPT || true
+          sudo sysctl -w net.bridge.bridge-nf-call-iptables=0 || true
+          sudo sysctl -w net.ipv4.ip_forward=1
+
+      # Root, namespaces, cgroups, mounts and nftables: disposable runner only.
+      # Docker Hub tests stay off (GOCKER_IT_HUB unset): shared runner IPs hit
+      # the anonymous pull rate limit.
       - name: Integration tests (root)
-        run: sudo -E env "PATH=$PATH" go test -tags integration -count=1 -v ./test/integration/...
+        run: sudo -E env "PATH=$PATH" go test -tags integration -count=1 -timeout 35m -v ./test/integration/...

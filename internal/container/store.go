@@ -48,13 +48,18 @@ var (
 )
 
 const (
-	configFile  = "config.json"
-	stateFile   = "state.json"
-	lockFile    = "lock"
-	storeLock   = ".lock"
-	tombPrefix  = ".removing-"
-	dirPerm     = 0o700
-	idHexLength = 64
+	configFile = "config.json"
+	stateFile  = "state.json"
+	lockFile   = "lock"
+	storeLock  = ".lock"
+	tombPrefix = ".removing-"
+	// createPrefix names the hidden directory a container is assembled in
+	// before it is renamed to <id>: a Create killed midway leaves no
+	// half-created container behind, only a temporary directory that the
+	// next Create removes.
+	createPrefix = ".creating-"
+	dirPerm      = 0o700
+	idHexLength  = 64
 )
 
 var (
@@ -145,9 +150,14 @@ func (s *Store) Create(cfg *types.ContainerConfig) (*types.ContainerState, error
 		}
 	}
 
+	// Leftovers of earlier Creates killed midway (the store lock serialises
+	// Creates, so none of them is in progress) and of Deletes killed after
+	// their rename.
+	s.removeStaleTemps()
+
 	dir := s.containerDir(cfg.ID)
-	if err := os.Mkdir(dir, dirPerm); err != nil {
-		return nil, fmt.Errorf("create container dir: %w", err)
+	if _, err := os.Lstat(dir); err == nil {
+		return nil, fmt.Errorf("create container dir: %s already exists", dir)
 	}
 	created := cfg.CreatedAt
 	if created.IsZero() {
@@ -159,16 +169,56 @@ func (s *Store) Create(cfg *types.ContainerConfig) (*types.ContainerState, error
 		Status:    types.StatusCreated,
 		CreatedAt: created,
 	}
-	if err := writeJSONAtomic(dir, configFile, cfg); err != nil {
-		os.RemoveAll(dir)
+	// Assemble the container in a hidden directory, then rename it into
+	// place: <id>/ appears complete or not at all, even if gocker is killed.
+	tmp, err := os.MkdirTemp(s.dir, createPrefix+cfg.ID[:12]+"-")
+	if err != nil {
+		return nil, fmt.Errorf("create container dir: %w", err)
+	}
+	fail := func(err error) (*types.ContainerState, error) {
+		os.RemoveAll(tmp)
 		return nil, fmt.Errorf("create container %s: %w", cfg.ID, err)
 	}
-	// state.json is written last: its presence marks the container as complete.
-	if err := writeJSONAtomic(dir, stateFile, st); err != nil {
-		os.RemoveAll(dir)
-		return nil, fmt.Errorf("create container %s: %w", cfg.ID, err)
+	if err := os.Chmod(tmp, dirPerm); err != nil {
+		return fail(err)
 	}
+	if err := writeJSONAtomic(tmp, configFile, cfg); err != nil {
+		return fail(err)
+	}
+	if err := writeJSONAtomic(tmp, stateFile, st); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		return fail(err)
+	}
+	syncDir(s.dir)
 	return st, nil
+}
+
+// staleTombAge is how old a Delete tombstone must be before Create removes
+// it: younger ones may belong to a Delete still running in another process.
+const staleTombAge = time.Minute
+
+// removeStaleTemps removes hidden directories left by killed Creates and
+// Deletes. Called with the store lock held.
+func (s *Store) removeStaleTemps() {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case strings.HasPrefix(name, createPrefix):
+		case strings.HasPrefix(name, tombPrefix):
+			if fi, err := e.Info(); err != nil || time.Since(fi.ModTime()) < staleTombAge {
+				continue
+			}
+		default:
+			continue
+		}
+		os.RemoveAll(filepath.Join(s.dir, name))
+	}
 }
 
 // LoadConfig reads containers/<id>/config.json.

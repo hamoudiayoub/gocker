@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
@@ -257,10 +258,51 @@ func (p *puller) layer(ctx context.Context, d descriptor, diffID string) error {
 	return nil
 }
 
-// download streams blob d into blobs/sha256/<hex>.partial-<random> while
+// downloadAttempts bounds the tries of one blob download.
+const downloadAttempts = 4
+
+// downloadRetryDelay is the wait before the second try, doubled before
+// each following one (unit tests shorten it).
+var downloadRetryDelay = time.Second
+
+// download is downloadOnce, retried on transient failures: registries and
+// their CDNs time out or reset connections now and then (Docker retries
+// too). A digest mismatch or a 4xx answer other than 408 is final.
+func (p *puller) download(ctx context.Context, d descriptor) (string, error) {
+	delay := downloadRetryDelay
+	for attempt := 1; ; attempt++ {
+		path, err := p.downloadOnce(ctx, d)
+		if err == nil || attempt == downloadAttempts || ctx.Err() != nil || !transientDownloadError(err) {
+			return path, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", err
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
+}
+
+// transientDownloadError reports whether a failed download may succeed if
+// tried again: network errors, timeouts and truncated bodies, HTTP 5xx and
+// 408. Not: content that does not match its digest, other HTTP errors (404,
+// 401, and 429: Docker Hub's rate limit lasts hours, not seconds).
+func transientDownloadError(err error) bool {
+	if errors.Is(err, errDigestMismatch) {
+		return false
+	}
+	var se *statusErr
+	if errors.As(err, &se) {
+		return se.code >= 500 || se.code == http.StatusRequestTimeout
+	}
+	return true
+}
+
+// downloadOnce streams blob d into blobs/sha256/<hex>.partial-<random> while
 // hashing it, and renames it to blobs/sha256/<hex> only if its size and
 // sha256 match d. It returns the final path.
-func (p *puller) download(ctx context.Context, d descriptor) (path string, err error) {
+func (p *puller) downloadOnce(ctx context.Context, d descriptor) (path string, err error) {
 	final := p.s.blobPath(d.Digest)
 	if p.s.hasBlob(d) {
 		return final, nil
