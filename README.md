@@ -1,5 +1,7 @@
 # Gocker
 
+[![CI](https://github.com/hamoudiayoub/gocker/actions/workflows/ci.yml/badge.svg)](https://github.com/hamoudiayoub/gocker/actions/workflows/ci.yml)
+
 A container runtime written in Go from scratch — no Docker, runc or containerd.
 Gocker pulls images from Docker Hub and runs them isolated, with CPU and memory
 limits, its own network, volumes, a terminal, `exec`, and a security profile close
