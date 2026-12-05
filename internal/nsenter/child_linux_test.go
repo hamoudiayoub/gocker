@@ -23,6 +23,7 @@ type fakeSteps struct {
 	user    user.User
 	userErr error
 	cgErr   error
+	mntErr  error
 	cdErr   error
 	lookErr error
 	finErr  error
@@ -39,6 +40,10 @@ func (f *fakeSteps) steps() childSteps {
 		joinCgroupNS: func() error {
 			f.calls = append(f.calls, "cgroupns")
 			return f.cgErr
+		},
+		joinMountNS: func() error {
+			f.calls = append(f.calls, "mntns")
+			return f.mntErr
 		},
 		resolveUser: func(spec string) (user.User, error) {
 			f.calls = append(f.calls, "user "+spec)
@@ -79,6 +84,7 @@ func childTestSpec() *childSpec {
 			CapDrop:    []string{"ALL"},
 		},
 		CgroupNS: true,
+		MountNS:  true,
 	}
 }
 
@@ -88,7 +94,7 @@ func TestChildExecSteps(t *testing.T) {
 	if err := childExec(spec, f.steps()); err != nil {
 		t.Fatalf("childExec: %v", err)
 	}
-	want := []string{"cgroupns", "user alice", "chdir /srv", "lookpath id uid=1000", "finalize uid=1000", "exec /usr/bin/id"}
+	want := []string{"cgroupns", "mntns", "user alice", "chdir /srv", "lookpath id uid=1000", "finalize uid=1000", "exec /usr/bin/id"}
 	if !reflect.DeepEqual(f.calls, want) {
 		t.Errorf("steps = %q\nwant %q", f.calls, want)
 	}
@@ -131,6 +137,7 @@ func TestChildExecErrors(t *testing.T) {
 	}{
 		{"no command", func(_ *fakeSteps, s *childSpec) { s.Config.Args = nil }, 125, "no command specified", "", "exec"},
 		{"cgroup namespace", func(f *fakeSteps, _ *childSpec) { f.cgErr = unix.EINVAL }, 125, "join the cgroup namespace", "cgroupns", "user"},
+		{"mount namespace", func(f *fakeSteps, _ *childSpec) { f.mntErr = unix.EINVAL }, 125, "join the mount namespace", "mntns", "user"},
 		{"unknown user", func(f *fakeSteps, _ *childSpec) {
 			f.userErr = fmt.Errorf("unable to find user alice: %w", user.ErrNoPasswdEntries)
 		}, 125, "unable to find user alice: no matching entries in passwd file", "user alice", "chdir"},

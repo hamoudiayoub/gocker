@@ -65,14 +65,15 @@ func childRun(args []string) int {
 		}
 	}
 	errPipe := rawFD(errorFD)
-	// Nothing else gocker inherited may reach the process either (fd 5 is
-	// closed once joined anyway).
-	if err := cloexecFrom(cgroupNSFD); err != nil {
+	// Nothing else gocker inherited may reach the process either (fds 5 and
+	// 6 are closed once joined anyway).
+	if err := cloexecFrom(mountNSFD); err != nil {
 		return report(errPipe, failf(runtime.ExitSetupFailed, "exec-init: mark descriptors close-on-exec: %w", err))
 	}
 
 	// Our cwd is gocker's /proc/<pid>/fd on the host (see the package
-	// comment): leave it before anything else. The root is the container's.
+	// comment): leave it before anything else. The mount namespace is still
+	// gocker's until joinMountNS.
 	if err := unix.Chdir("/"); err != nil {
 		return report(errPipe, failf(runtime.ExitSetupFailed, "exec-init: chdir /: %w", err))
 	}
@@ -142,11 +143,14 @@ func readSpec(r io.Reader) (*childSpec, error) {
 
 // childSteps are the helper's system calls, replaced by fakes in tests.
 type childSteps struct {
-	// joinCgroupNS joins the namespace open on fd 5 and closes it.
+	// joinCgroupNS joins the namespace open on fd 6 and closes it.
 	joinCgroupNS func() error
-	resolveUser  func(spec string) (user.User, error)
-	chdir        func(dir string) error
-	lookPath     func(name string, env []string, u user.User) (string, error)
+	// joinMountNS joins the mount namespace open on fd 5 and closes it:
+	// from then on "/" is the container's root.
+	joinMountNS func() error
+	resolveUser func(spec string) (user.User, error)
+	chdir       func(dir string) error
+	lookPath    func(name string, env []string, u user.User) (string, error)
 	// finalize confines the calling thread as u (security.Finalize).
 	finalize func(cfg *types.ContainerConfig, u user.User) error
 	exec     func(path string, argv, envv []string) error
@@ -159,6 +163,20 @@ func hostSteps() childSteps {
 			// execs. setns needs no single-threaded process for cgroup.
 			err := unix.Setns(cgroupNSFD, unix.CLONE_NEWCGROUP)
 			unix.Close(cgroupNSFD)
+			return err
+		},
+		joinMountNS: func() error {
+			// setns(CLONE_NEWNS) refuses a thread that shares its
+			// filesystem context (root, cwd) with other threads, as every
+			// Go thread does: give the calling (main, locked) thread a
+			// private one first. That thread then has the container's
+			// root and cwd, and every later step runs on it; execve keeps
+			// them for the process.
+			if err := unix.Unshare(unix.CLONE_FS); err != nil {
+				return fmt.Errorf("unshare(CLONE_FS): %w", err)
+			}
+			err := unix.Setns(mountNSFD, unix.CLONE_NEWNS)
+			unix.Close(mountNSFD)
 			return err
 		},
 		// The mount namespace and root are the container's for the whole
@@ -184,6 +202,16 @@ func childExec(spec *childSpec, steps childSteps) error {
 	if spec.CgroupNS {
 		if err := steps.joinCgroupNS(); err != nil {
 			return failf(runtime.ExitSetupFailed, "join the cgroup namespace of the container: %w", err)
+		}
+	}
+	// The helper was started in gocker's mount namespace, so that the
+	// kernel found its ELF interpreter (a cgo build of gocker is dynamically
+	// linked) on the host, not in the container. It joins the container's
+	// now, before resolving anything inside it. (Without MountNS, unit tests
+	// use their own mount namespace as the container's.)
+	if spec.MountNS {
+		if err := steps.joinMountNS(); err != nil {
+			return failf(runtime.ExitSetupFailed, "join the mount namespace of the container: %w", err)
 		}
 	}
 	// Errors read like Docker's ("unable to find user nobody2: ..."), unwrapped.

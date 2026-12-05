@@ -7,27 +7,33 @@
 // the threads share their filesystem context (CLONE_FS: root and cwd), and a
 // Go program is always multi-threaded. A goroutine locked to its OS thread
 // can unshare(CLONE_FS) first: the thread then owns a private copy of root
-// and cwd, and may setns into the namespaces of the container's PID 1, opened
+// and cwd. It setns()es into namespaces of the container's PID 1, opened
 // beforehand through /proc/<pid>/ns: IPC, UTS, network (skipped when it is
-// gocker's own, i.e. --network host), PID (which only applies to the
-// thread's future children) and mount last (it switches the thread's root
-// and cwd to the container's root). Namespaces and the fs context are
-// per-thread in Linux: the other threads of gocker are untouched. A process
-// forked from that thread is born in all of these namespaces, and directly in
-// the container's cgroup with clone3(CLONE_INTO_CGROUP). The thread is never
+// gocker's own, i.e. --network host) and PID (which only applies to the
+// thread's future children). Namespaces and the fs context are per-thread in
+// Linux: the other threads of gocker are untouched. A process forked from
+// that thread is born in all of these namespaces, and directly in the
+// container's cgroup with clone3(CLONE_INTO_CGROUP). The thread is never
 // reused: its goroutine exits without UnlockOSThread, so the Go runtime
 // terminates it instead of returning it to its pool, and the threads the
 // runtime creates meanwhile are cloned by its template thread, not by it.
 //
-// The cgroup namespace is the exception: the helper (below) joins it
-// itself. With cgroup2 mounted "nsdelegate" (systemd's default),
-// clone3(CLONE_INTO_CGROUP) requires the caller's cgroup namespace to see
-// both the source cgroup (gocker's own) and the target; from inside the
-// container's cgroup namespace, rooted at the container's cgroup, gocker's
-// cgroup is invisible and clone3 fails with ENOENT. So the helper is born in
-// the container's cgroup from a thread that is still in gocker's cgroup
-// namespace, then calls setns(CLONE_NEWCGROUP) on fd 5 (setns has no such
-// check) from the thread that later execs.
+// The mount and cgroup namespaces are joined by the helper (below) itself,
+// on its locked main thread, with the same unshare(CLONE_FS) step for the
+// mount namespace:
+//
+//   - mount: the helper must be exec'd from gocker's mount namespace. A cgo
+//     build of gocker is dynamically linked, and the kernel looks for its ELF
+//     interpreter (/lib64/ld-linux-x86-64.so.2) in the root of the calling
+//     thread: from inside the container's root it is usually missing and
+//     execve fails with ENOENT.
+//   - cgroup: with cgroup2 mounted "nsdelegate" (systemd's default),
+//     clone3(CLONE_INTO_CGROUP) requires the caller's cgroup namespace to
+//     see both the source cgroup (gocker's own) and the target; from inside
+//     the container's cgroup namespace, rooted at the container's cgroup,
+//     gocker's cgroup is invisible and clone3 fails with ENOENT. The helper
+//     is born in the container's cgroup from a thread still in gocker's
+//     cgroup namespace (setns has no such check).
 //
 // # The helper
 //
@@ -41,7 +47,8 @@
 //	      then EOF
 //	fd 4  error pipe, write end, close-on-exec (runtime.WriteInitError
 //	      format): EOF without data means execve succeeded
-//	fd 5  the container's cgroup namespace (when it is not gocker's)
+//	fd 5  the container's mount namespace
+//	fd 6  the container's cgroup namespace (when it is not gocker's)
 //
 // The helper refuses to run unless started by Exec (_GOCKER_EXEC_INIT=1),
 // leaves the cwd it was started with, joins the cgroup namespace, resolves
@@ -124,7 +131,8 @@ const childEnvVar = "_GOCKER_EXEC_INIT"
 const (
 	specFD     = 3
 	errorFD    = runtime.ErrorFD // 4
-	cgroupNSFD = 5
+	mountNSFD  = 5               // the container's mount namespace, joined by the helper
+	cgroupNSFD = 6               // the container's cgroup namespace (when it is not gocker's)
 )
 
 // maxSpec bounds the spec read by the helper.
@@ -214,7 +222,10 @@ type childSpec struct {
 	// TTY and Interactive describe the exec'd process; its security fields
 	// (CapAdd, CapDrop, Seccomp, AllowNewPrivileges) are the container's.
 	Config types.ContainerConfig `json:"config"`
-	// CgroupNS: the container's cgroup namespace is open on fd 5.
+	// MountNS: the container's mount namespace is open on fd 5 (always for
+	// a real container; unit tests run in their own).
+	MountNS bool `json:"mountNs,omitempty"`
+	// CgroupNS: the container's cgroup namespace is open on fd 6.
 	CgroupNS bool `json:"cgroupNs,omitempty"`
 }
 

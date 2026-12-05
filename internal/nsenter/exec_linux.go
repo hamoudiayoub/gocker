@@ -84,9 +84,11 @@ type namespace struct {
 	file *os.File
 }
 
-// threadNamespaces are joined in this order by the locked thread: mount
-// last, since it switches the thread's root and cwd. The cgroup namespace
-// is joined by the helper (see the package comment).
+// threadNamespaces are joined in this order by the locked thread. The
+// mount and cgroup namespaces are joined by the helper itself (see the
+// package comment): the helper must be exec'd from gocker's mount
+// namespace, where the kernel finds its ELF interpreter when gocker is
+// dynamically linked (cgo builds).
 var threadNamespaces = []struct {
 	name string
 	flag int
@@ -95,13 +97,13 @@ var threadNamespaces = []struct {
 	{"uts", unix.CLONE_NEWUTS},
 	{"net", unix.CLONE_NEWNET},
 	{"pid", unix.CLONE_NEWPID},
-	{"mnt", unix.CLONE_NEWNS},
 }
 
 // target is where the process is started: open handles taken before
 // anything is joined.
 type target struct {
 	namespaces []namespace // joined by the locked thread, in order
+	mountNS    *os.File    // joined by the helper
 	cgroupNS   *os.File    // joined by the helper; nil: stay in gocker's
 	cgroupDir  *os.File    // clone3 CLONE_INTO_CGROUP; nil: gocker's cgroup
 }
@@ -109,6 +111,9 @@ type target struct {
 func (t *target) close() {
 	for _, ns := range t.namespaces {
 		ns.file.Close()
+	}
+	if t.mountNS != nil {
+		t.mountNS.Close()
 	}
 	if t.cgroupNS != nil {
 		t.cgroupNS.Close()
@@ -171,6 +176,9 @@ func openTarget(cfg *types.ContainerConfig, pid int, startTime uint64) (_ *targe
 			t.namespaces = append(t.namespaces, namespace{name: ns.name, flag: ns.flag, file: f})
 		}
 	}
+	if t.mountNS, _, err = open("mnt"); err != nil {
+		return nil, err
+	}
 	if t.cgroupNS, _, err = open("cgroup"); err != nil {
 		return nil, err
 	}
@@ -221,9 +229,10 @@ func runInTarget(t *target, spec *childSpec, opts ExecOptions) (int, error) {
 		specW.Close()
 		return -1, fmt.Errorf("exec: error pipe: %w", err)
 	}
-	extra := []*os.File{specR, errW} // fd 3 and 4
+	extra := []*os.File{specR, errW, t.mountNS} // fd 3, 4 and 5 (nil: fd 5 closed)
+	spec.MountNS = t.mountNS != nil
 	if t.cgroupNS != nil {
-		extra = append(extra, t.cgroupNS) // fd 5
+		extra = append(extra, t.cgroupNS) // fd 6
 		spec.CgroupNS = true
 	}
 
@@ -325,9 +334,9 @@ func runInTarget(t *target, spec *childSpec, opts ExecOptions) (int, error) {
 // startInNamespaces joins t's namespaces on a locked thread and starts cmd
 // from it. That thread is then discarded (see the package comment).
 //
-// Nothing on that thread may resolve a path once the mount namespace is
-// joined, other than cmd.Path (relative to cwd): exec.Cmd would open
-// os.DevNull for nil stdio, so newStdio never leaves one nil.
+// The thread stays in gocker's mount namespace (the helper joins the
+// container's); its private cwd is gocker's /proc/self/fd, against which
+// cmd.Path is resolved.
 func startInNamespaces(t *target, cmd *exec.Cmd, cwd int) error {
 	fds := make([]int, len(t.namespaces))
 	for i, ns := range t.namespaces {
@@ -339,7 +348,7 @@ func startInNamespaces(t *target, cmd *exec.Cmd, cwd int) error {
 		// terminates this thread with its namespaces instead of reusing it.
 		goruntime.LockOSThread()
 		done <- func() error {
-			// Private root and cwd: setns(CLONE_NEWNS) requires it.
+			// A private cwd: the Fchdir below must not move gocker's.
 			if err := unix.Unshare(unix.CLONE_FS); err != nil {
 				return fmt.Errorf("unshare(CLONE_FS): %w", err)
 			}
