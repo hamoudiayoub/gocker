@@ -67,6 +67,10 @@
 //	                         else "notty"
 //	probe readlink <path>    print the target of a symbolic link
 //
+// Phase 7 (build):
+//
+//	probe rm <path>          remove a file or an empty directory
+//
 // Errors are printed to stderr with exit status 1. Build it with
 // CGO_ENABLED=0 so that it needs nothing else in the rootfs.
 package main
@@ -209,6 +213,9 @@ func main() {
 				}
 			}
 		}
+	case "rm":
+		need(args, 1)
+		check(os.Remove(args[0]))
 	case "readlink":
 		need(args, 1)
 		target, err := os.Readlink(args[0])

@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/hamoudiayoub/gocker/internal/testutil"
 	"github.com/hamoudiayoub/gocker/internal/types"
 	"github.com/hamoudiayoub/gocker/internal/user"
 )
@@ -49,6 +50,9 @@ func init() {
 func TestMain(m *testing.M) {
 	switch os.Getenv(modeEnv) {
 	case "":
+		// Helpers execute this binary as uid 1000: under `sudo go test` it
+		// must be copied out of root's private build directory first.
+		testutil.ReexecFromAccessibleCopy()
 		os.Exit(m.Run())
 	case "finalize":
 		os.Exit(helperFinalize(false))

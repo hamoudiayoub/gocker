@@ -3,7 +3,7 @@
 A container runtime written in Go from scratch — no Docker, runc or containerd.
 Gocker pulls images from Docker Hub and runs them isolated, with CPU and memory
 limits, its own network, volumes, a terminal, `exec`, and a security profile close
-to Docker's. It is about 17,000 lines of Go (plus 25,000 lines of tests), cgo-free, and every feature is covered
+to Docker's. It is about 18,500 lines of Go (plus 26,000 lines of tests), cgo-free, and every feature is covered
 by integration tests that run real containers.
 
 ```console
@@ -35,6 +35,8 @@ $ sudo gocker stop web && sudo gocker rm web
 | Interaction | `exec [-it]`, `-it` pseudo-terminals with resize, `-e`, `-w`, `-u`, `--entrypoint` |
 | Storage | `-v /host:/ctr[:ro]` bind mounts and named volumes (`gocker volume create\|ls\|inspect\|rm`) |
 | Security | Docker's 14 default capabilities, `--cap-add/--cap-drop`, `no_new_privs`, a seccomp BPF filter written in Go, masked `/proc` paths, users from the image's `/etc/passwd`, init and exec helper run from a sealed memfd (CVE-2019-5736), no inherited descriptors (CVE-2024-21626) |
+| Build | `gocker build` from a Dockerfile subset (FROM, RUN, COPY/ADD, ENV, ARG, WORKDIR, USER, CMD, ENTRYPOINT, STOPSIGNAL): each RUN runs in a real container whose OverlayFS changes become a layer |
+| API | `gocker daemon`: REST API on a Unix socket (containers, logs, stats, images), running the same code as the CLI |
 
 ## How it works
 
@@ -121,6 +123,17 @@ sudo gocker exec -it db redis-cli ping
 sudo gocker stats --no-stream
 sudo gocker stop db && sudo gocker rm db
 sudo gocker volume ls
+
+# Build an image (Dockerfile subset) and run it
+printf 'FROM alpine:3.20\nRUN apk add --no-cache curl\nCMD ["curl", "--version"]\n' > Dockerfile
+sudo gocker build -t with-curl:1 .
+sudo gocker run --rm with-curl:1
+
+# REST API on a Unix socket
+sudo gocker daemon &
+sudo curl --unix-socket /run/gocker.sock http://gocker/v1/containers?all=1
+sudo curl --unix-socket /run/gocker.sock -X POST http://gocker/v1/containers \
+     -d '{"Image": "nginx:alpine", "Ports": ["8080:80"]}'
 ```
 
 | Command | What it does |
@@ -133,7 +146,19 @@ sudo gocker volume ls
 | `stats [--no-stream] [CTR...]` | CPU, memory and PIDs from cgroups |
 | `pull IMAGE`, `images [-q]` | download an image; list stored images |
 | `volume create\|ls\|inspect\|rm` | manage named volumes |
+| `build -t NAME:TAG [-f FILE] [--build-arg K=V] CONTEXT` | build an image from a Dockerfile |
+| `daemon [--socket PATH]` | serve the REST API (see below) |
 | `version` | print the version |
+
+REST API (`gocker daemon`, socket `/run/gocker.sock`, mode 0660 root): `GET
+/v1/version`, `GET /v1/containers[?all=1]`, `POST /v1/containers` (JSON body:
+`Image` or `Rootfs`, `Cmd`, `Name`, `Env`, `Ports`, `Volumes`, `Memory`, `Cpus`,
+`PidsLimit`, `Network`, `User`, `WorkingDir`, `Entrypoint`, `Init`, `AutoRemove`,
+`CapAdd`, `CapDrop`, `SecurityOpt`), `GET /v1/containers/{id}`,
+`GET /v1/containers/{id}/logs[?tail=N&follow=1&timestamps=1]`,
+`GET /v1/containers/{id}/stats`, `POST /v1/containers/{id}/stop[?t=N]`,
+`DELETE /v1/containers/{id}[?force=1]`, `GET /v1/images`, `POST /v1/images/pull`
+(`{"Image": "..."}`). Errors are `{"message": "..."}` with 400, 404, 409, 422 or 500.
 
 Main `run` flags: `-d`, `-i`, `-t`, `--rm`, `--name`, `--hostname`, `-e K=V`,
 `-w DIR`, `-u USER[:GROUP]`, `--entrypoint`, `-m 256m`, `--cpus 0.5`,
@@ -169,10 +194,10 @@ sudo go test -tags integration ./test/integration/...       # real containers, a
 sudo GOCKER_IT_HUB=1 go test -tags integration ./test/integration/...   # + Docker Hub
 ```
 
-- **460 unit tests** across all 18 packages: parsers, state machines, the seccomp filter
+- **471 unit tests** across 22 packages: parsers, state machines, the seccomp filter
   run on a BPF interpreter, protocols through fakes, and real namespaces or ptys
   where it is safe.
-- **138 integration tests** run real containers as root and check isolation,
+- **143 integration tests** run real containers as root and check isolation,
   limits (OOM kill, fork bomb, CPU quota), lifecycle, images (from an in-process
   test registry), whiteouts, networking and ports, exec, terminals, volumes and the
   security profile — and that nothing leaks: no mount, cgroup, veth, IP, nftables
@@ -193,7 +218,11 @@ sudo GOCKER_IT_HUB=1 go test -tags integration ./test/integration/...   # + Dock
 - The seccomp filter refuses foreign-architecture system calls, so 32-bit binaries
   do not run; it is not relaxed when `CAP_SYS_ADMIN` is added (use
   `--security-opt seccomp=unconfined` too).
-- Docker Hub limits anonymous pulls; there is no `login`.
+- Docker Hub limits anonymous pulls; there is no `login` and no `push`.
+- `gocker build`: one stage, no build cache, no `ADD` from a URL or archive
+  extraction, no `COPY --chown`/`--from`, no `HEALTHCHECK`/`SHELL`/`ONBUILD`.
+- Rootless mode (user namespaces, delegated cgroups, slirp4netns/pasta) is not
+  implemented.
 
 ## Project layout
 
@@ -215,7 +244,8 @@ internal/
   firewall/           NAT and published ports (nftables)
   security/           capabilities, no_new_privs, seccomp
   user/               /etc/passwd and /etc/group resolution
-  tty/, logs/, volume/, lock/, paths/, types/
+  build/              Dockerfile parser and builder
+  tty/, logs/, volume/, lock/, paths/, types/, testutil/
 test/integration/     integration, chaos and leak tests; in-process registry; probe
 docs/                 design (French), roadmap, benchmarks
 ```

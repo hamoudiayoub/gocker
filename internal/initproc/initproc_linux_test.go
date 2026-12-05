@@ -38,6 +38,7 @@ import (
 
 	"github.com/hamoudiayoub/gocker/internal/runtime"
 	"github.com/hamoudiayoub/gocker/internal/security"
+	"github.com/hamoudiayoub/gocker/internal/testutil"
 	"github.com/hamoudiayoub/gocker/internal/types"
 	"github.com/hamoudiayoub/gocker/internal/user"
 )
@@ -64,6 +65,9 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(run(os.Args[1:], sys))
 	}
+	// Tests run this binary as uid 1000: under `sudo go test` it must be
+	// copied out of root's private build directory first.
+	testutil.ReexecFromAccessibleCopy()
 	os.Exit(m.Run())
 }
 

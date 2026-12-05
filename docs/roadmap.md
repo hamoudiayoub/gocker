@@ -15,8 +15,9 @@ mechanisms are grouped so several agents can work on one phase in parallel.
 | 6 | Robustness and presentation | 9 | CI integration tests · leak and chaos tests · benchmarks, README | v1.0 |
 | 7 | Bonus | — | daemon + REST API · `gocker build` · rootless | v1.x |
 
-**Status:** Phases 1–6 done: v0.1, v0.2, v0.5 (phases 3, 4 and 5 were verified and
-landed together), v1.0. Next: Phase 7 (bonus).
+**Status:** done. Phases 1–6: v0.1, v0.2, v0.5 (phases 3, 4 and 5 were verified and
+landed together), v1.0. Phase 7: daemon and `gocker build` in v1.1; rootless mode is
+not implemented (see the README's limitations).
 
 ## Phase 1 — Isolated process with its own root (v0.1)
 
@@ -115,6 +116,13 @@ isolation, the root listing and that no mount leaks onto the host.
 
 ## Phase 7 — Bonus
 
-- Daemon + REST API on a Unix socket (`POST /v1/containers`, `GET /v1/containers/{id}`).
-- `gocker build` from a Dockerfile subset (FROM, RUN, COPY, ENV, CMD).
-- Rootless mode (user namespaces, delegated cgroups, slirp4netns/pasta).
+- Done — `gocker daemon`: REST API on a Unix socket (containers: list, create, inspect,
+  logs, stats, stop, delete; images: list, pull). Every action runs the same code as
+  the matching CLI command in-process.
+- Done — `gocker build` from a Dockerfile subset (FROM, RUN, COPY, ADD, ENV, ARG,
+  WORKDIR, USER, CMD, ENTRYPOINT, STOPSIGNAL): each RUN runs in a container whose
+  OverlayFS upper directory becomes a layer (`storage.DiffTar` converts whiteouts back
+  to the OCI format); the image is stored with `image.Store.Commit`.
+- Not done — rootless mode (user namespaces, delegated cgroups, slirp4netns/pasta):
+  every layer (cgroups, networking, mounts, the security profile) assumes real root,
+  and making each work unprivileged is a project of its own.
