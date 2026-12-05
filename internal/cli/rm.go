@@ -43,9 +43,10 @@ func removeContainers(store *container.Store, out, errOut io.Writer, refs []stri
 }
 
 // removeContainer removes one container: a running one only with force
-// (shim.Stop without grace period), then shim.Cleanup releases what it
-// still holds on the host and the store forgets it. A container that
-// disappears meanwhile (e.g. its shim honoured --rm) counts as removed.
+// (shim.Stop without grace period), then shim.Remove releases what it still
+// holds on the host (cgroup, overlay mount), deletes its writable layer and
+// the store forgets it. A container that disappears meanwhile (e.g. its
+// shim honoured --rm) counts as removed.
 func removeContainer(store *container.Store, ref string, force bool) error {
 	id, err := store.Resolve(ref)
 	if err != nil {
@@ -69,10 +70,7 @@ func removeContainer(store *container.Store, ref string, force bool) error {
 			return fmt.Errorf("kill container %s: %w", ref, err)
 		}
 	}
-	if err := shimCleanup(id); err != nil {
-		return fmt.Errorf("remove container %s: %w", ref, err)
-	}
-	if err := store.Delete(id); err != nil && !errors.Is(err, container.ErrNotFound) {
+	if err := shimRemove(id); err != nil && !errors.Is(err, container.ErrNotFound) {
 		return fmt.Errorf("remove container %s: %w", ref, err)
 	}
 	return nil

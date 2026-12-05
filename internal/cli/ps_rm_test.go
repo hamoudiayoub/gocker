@@ -77,7 +77,7 @@ func TestPs(t *testing.T) {
 	if len(lines) != 6 {
 		t.Fatalf("ps -a printed %d lines:\n%s", len(lines), out.String())
 	}
-	if strings.Join(strings.Fields(lines[0]), " ") != "CONTAINER ID IMAGE COMMAND CREATED STATUS NAMES" {
+	if strings.Join(strings.Fields(lines[0]), " ") != "CONTAINER ID IMAGE COMMAND CREATED STATUS PORTS NAMES" {
 		t.Errorf("header = %q", lines[0])
 	}
 	// Columns are aligned: every row has NAMES at the header's NAMES offset
@@ -134,7 +134,7 @@ func TestPsEmpty(t *testing.T) {
 	setRoot(t)
 	installFakeShim(t)
 	code, stdout, stderr := runCLI("ps", "-a")
-	if code != 0 || strings.TrimSpace(stdout) != "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   NAMES" || stderr != "" {
+	if code != 0 || strings.TrimSpace(stdout) != "CONTAINER ID   IMAGE   COMMAND   CREATED   STATUS   PORTS   NAMES" || stderr != "" {
 		t.Errorf("code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
@@ -169,8 +169,8 @@ func TestRm(t *testing.T) {
 	if stderr != "gocker: no such container: nope\n" {
 		t.Errorf("stderr = %q", stderr)
 	}
-	if want := []string{one, two, three, dead}; !reflect.DeepEqual(f.cleaned, want) {
-		t.Errorf("cleaned %q, want %q", f.cleaned, want)
+	if want := []string{one, two, three, dead}; !reflect.DeepEqual(f.removed, want) {
+		t.Errorf("removed %q, want %q", f.removed, want)
 	}
 	if len(f.stops) != 0 {
 		t.Errorf("stopped %v without -f", f.stops)
@@ -189,14 +189,14 @@ func TestRm(t *testing.T) {
 		t.Errorf("running container touched without -f: %v, stops %v", err, f.stops)
 	}
 
-	// -f: shim.Stop without grace period, Cleanup, then the store.
-	f.cleaned = nil
+	// -f: shim.Stop without grace period, then shim.Remove.
+	f.removed = nil
 	code, stdout, stderr = runCLI("rm", "-f", "alive")
 	if code != 0 || stdout != "alive\n" || stderr != "" {
 		t.Errorf("rm -f: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	if !reflect.DeepEqual(f.stops, []stopCall{{alive, 0}}) || !reflect.DeepEqual(f.cleaned, []string{alive}) {
-		t.Errorf("stops %v, cleaned %q", f.stops, f.cleaned)
+	if !reflect.DeepEqual(f.stops, []stopCall{{alive, 0}}) || !reflect.DeepEqual(f.removed, []string{alive}) {
+		t.Errorf("stops %v, removed %q", f.stops, f.removed)
 	}
 	if list, _ := store.List(); len(list) != 0 {
 		t.Errorf("%d containers left", len(list))
@@ -222,12 +222,12 @@ func TestRmFailures(t *testing.T) {
 	if code != 1 || stdout != "" || stderr != "gocker: kill container victim: cgroup.kill: permission denied\n" {
 		t.Errorf("stop failure: code %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
-	if len(f.cleaned) != 0 {
-		t.Errorf("cleaned %q after a failed stop", f.cleaned)
+	if len(f.removed) != 0 {
+		t.Errorf("removed %q after a failed stop", f.removed)
 	}
 
-	// A failed Cleanup keeps the container, so that rm can be retried.
-	f.cleanupErr = errors.New("destroy cgroup: device or resource busy")
+	// A failed Remove keeps the container, so that rm can be retried.
+	f.removeErr = errors.New("destroy cgroup: device or resource busy")
 	code, stdout, stderr = runCLI("rm", "busy")
 	if code != 1 || stdout != "" || stderr != "gocker: remove container busy: destroy cgroup: device or resource busy\n" {
 		t.Errorf("cleanup failure: code %d, stdout %q, stderr %q", code, stdout, stderr)
@@ -237,7 +237,7 @@ func TestRmFailures(t *testing.T) {
 	}
 
 	// A container removed by its own shim (--rm) while being stopped is gone: success.
-	f.cleanupErr = nil
+	f.removeErr = nil
 	delete(f.stopErr, victim)
 	f.reconcile = func(id string) (*types.ContainerState, error) { return store.LoadState(id) }
 	shimStop = func(id string, timeout time.Duration) error { return store.Delete(id) }

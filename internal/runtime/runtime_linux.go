@@ -3,6 +3,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	goruntime "runtime"
@@ -75,7 +76,23 @@ func start(opts StartOptions, namespaces bool) (*Process, error) {
 		return nil, fmt.Errorf("runtime: error pipe: %w", err)
 	}
 
-	cmd := exec.Command(selfExe, "init", cfg.ID)
+	// init runs from a sealed in-memory copy of gocker's binary, never from
+	// the file on the host (CVE-2019-5736 in runc): a container whose program
+	// is a script starting with "#!/proc/self/exe" would otherwise run
+	// gocker's own file as a container process, which other container
+	// processes could then reopen through /proc/<pid>/exe and overwrite once
+	// it exits. "/proc/self/fd/N" is resolved by the child before it execs,
+	// in the host's /proc: nothing of the container is involved yet.
+	exe, err := sealedSelf()
+	if err != nil {
+		syncR.Close()
+		syncW.Close()
+		errR.Close()
+		errW.Close()
+		return nil, err
+	}
+	defer exe.Close() // the child execs it before Start returns
+	cmd := exec.Command(fmt.Sprintf("/proc/self/fd/%d", exe.Fd()), "init", cfg.ID)
 	// Keep the caller's environment (GOCKER_ROOT in particular): the child
 	// reloads config.json through paths. The container program never sees
 	// it: initproc execs with cfg.Env only.
@@ -100,6 +117,40 @@ func start(opts StartOptions, namespaces bool) (*Process, error) {
 		return nil, fmt.Errorf("runtime: start init of container %s: %w", cfg.ShortID(), err)
 	}
 	return &Process{pid: cmd.Process.Pid, cmd: cmd, syncW: syncW, errR: errR}, nil
+}
+
+// sealedSeals forbid any write, resize or seal change of the binary copy,
+// for everyone, root included.
+const sealedSeals = unix.F_SEAL_SEAL | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW | unix.F_SEAL_WRITE
+
+// sealedSelf copies gocker's own binary (selfExe) into a new executable,
+// close-on-exec memfd and seals it. A kernel refusing executable memfds
+// (vm.memfd_noexec=2) makes container start fail rather than fall back to
+// the unprotected file.
+func sealedSelf() (*os.File, error) {
+	src, err := os.Open(selfExe)
+	if err != nil {
+		return nil, fmt.Errorf("runtime: open gocker's binary: %w", err)
+	}
+	defer src.Close()
+	flags := unix.MFD_CLOEXEC | unix.MFD_ALLOW_SEALING
+	fd, err := unix.MemfdCreate("gocker-init", flags|unix.MFD_EXEC)
+	if err == unix.EINVAL { // MFD_EXEC needs Linux 6.3; memfds were executable before
+		fd, err = unix.MemfdCreate("gocker-init", flags)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("runtime: memfd_create for init's binary: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), "memfd:gocker-init")
+	if _, err := io.Copy(f, src); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("runtime: copy gocker's binary to a memfd: %w", err)
+	}
+	if _, err := unix.FcntlInt(f.Fd(), unix.F_ADD_SEALS, sealedSeals); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("runtime: seal init's binary: %w", err)
+	}
+	return f, nil
 }
 
 // cloneFlags returns the namespaces created for a container by clone(2).

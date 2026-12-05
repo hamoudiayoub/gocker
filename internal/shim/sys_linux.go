@@ -27,6 +27,9 @@ func shimCommand(id string, report *os.File) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// signalNum returns the signal named name ("SIGQUIT"), or 0 if unknown.
+func signalNum(name string) syscall.Signal { return unix.SignalNum(name) }
+
 // openReportFD returns fd 3 marked close-on-exec (the container must not
 // inherit it), or nil when it is not open.
 func openReportFD() *os.File {

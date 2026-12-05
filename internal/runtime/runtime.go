@@ -55,7 +55,8 @@ const InitEnv = "_GOCKER_INIT"
 // rooted at the container's cgroup. The container program never sees it.
 const UnshareCgroupEnv = "_GOCKER_UNSHARE_CGROUPNS"
 
-// selfExe is the binary re-executed as the init child.
+// selfExe is gocker's own binary. The init child runs a sealed memfd copy of
+// it (see sealedSelf), never this path directly.
 const selfExe = "/proc/self/exe"
 
 // abortGrace is how long Abort waits for the child to notice the closed sync

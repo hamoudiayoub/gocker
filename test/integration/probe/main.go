@@ -35,14 +35,49 @@
 //	                         times (forever if n is 0); every third tick also
 //	                         prints "tock <i>" to stderr
 //
+// Phase 3 (images):
+//
+//	probe id                 print "uid=<u> gid=<g> groups=<g1,g2...>" (groups
+//	                         sorted, comma-separated, empty if none)
+//	probe write <file> <s>   create or truncate file with content s
+//
+// Phase 4 (networking):
+//
+//	probe listen <port> [msg] print "listening", then serve HTTP on :port; every
+//	                         request gets msg (default "hello from <hostname>")
+//	                         and a newline
+//	probe get <url>          HTTP GET (5 s timeout), print the body
+//	probe ip                 print "<iface> <addr/prefix>" for every IPv4
+//	                         address, sorted, then "default via <gw>" if any
+//	probe resolve <name>     print the addresses of name (Go resolver: reads
+//	                         /etc/hosts and /etc/resolv.conf), sorted
+//
+// Phase 5 (exec, tty, volumes, security):
+//
+//	probe caps               print the CapInh, CapPrm, CapEff, CapBnd, CapAmb,
+//	                         NoNewPrivs and Seccomp lines of /proc/self/status
+//	                         as "<Field> <value>"
+//	probe try <op>           attempt a privileged operation and print "ok" or
+//	                         the errno name ("EPERM"...), always exiting 0.
+//	                         ops: mount (tmpfs on /tmp), reboot (CAD_OFF:
+//	                         harmless), unshare (CLONE_NEWNS), keyctl,
+//	                         sethostname, chown (/probe to 1000:1000),
+//	                         rawsocket (AF_INET SOCK_RAW)
+//	probe tty                print "tty <rows>x<cols>" if stdin is a terminal,
+//	                         else "notty"
+//	probe readlink <path>    print the target of a symbolic link
+//
 // Errors are printed to stderr with exit status 1. Build it with
 // CGO_ENABLED=0 so that it needs nothing else in the rootfs.
 package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -51,6 +86,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 func main() {
@@ -133,6 +169,61 @@ func main() {
 		signal.Ignore(syscall.SIGTERM, syscall.SIGINT)
 		fmt.Println("ready")
 		time.Sleep(seconds(args[0]))
+	case "id":
+		groups, err := os.Getgroups()
+		check(err)
+		sort.Ints(groups)
+		gs := make([]string, len(groups))
+		for i, g := range groups {
+			gs[i] = strconv.Itoa(g)
+		}
+		fmt.Printf("uid=%d gid=%d groups=%s\n", os.Getuid(), os.Getgid(), strings.Join(gs, ","))
+	case "write":
+		need(args, 2)
+		check(os.WriteFile(args[0], []byte(args[1]), 0o644))
+	case "listen":
+		need(args, 1)
+		listen(args[0], args[1:])
+	case "get":
+		need(args, 1)
+		httpGet(args[0])
+	case "ip":
+		printIPs()
+	case "resolve":
+		need(args, 1)
+		addrs, err := net.DefaultResolver.LookupHost(context.Background(), args[0])
+		check(err)
+		sort.Strings(addrs)
+		for _, a := range addrs {
+			fmt.Println(a)
+		}
+	case "caps":
+		data, err := os.ReadFile("/proc/self/status")
+		check(err)
+		for _, line := range strings.Split(string(data), "\n") {
+			k, v, ok := strings.Cut(line, ":")
+			switch k {
+			case "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp":
+				if ok {
+					fmt.Println(k, strings.TrimSpace(v))
+				}
+			}
+		}
+	case "readlink":
+		need(args, 1)
+		target, err := os.Readlink(args[0])
+		check(err)
+		fmt.Println(target)
+	case "try":
+		need(args, 1)
+		fmt.Println(errnoName(try(args[0])))
+	case "tty":
+		ws, err := unixWinsize(0)
+		if err != nil {
+			fmt.Println("notty")
+		} else {
+			fmt.Printf("tty %dx%d\n", ws[0], ws[1])
+		}
 	case "ticker":
 		need(args, 2)
 		ticker(atoi(args[0]), time.Duration(atoi(args[1]))*time.Millisecond)
@@ -250,6 +341,146 @@ func ticker(n int, every time.Duration) {
 			time.Sleep(every)
 		}
 	}
+}
+
+// listen serves HTTP on :port, answering every request with msg.
+func listen(port string, rest []string) {
+	msg := strings.Join(rest, " ")
+	if msg == "" {
+		h, _ := os.Hostname()
+		msg = "hello from " + h
+	}
+	ln, err := net.Listen("tcp", ":"+port)
+	check(err)
+	fmt.Println("listening")
+	check(http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, msg)
+	})))
+}
+
+// httpGet prints the body of url.
+func httpGet(url string) {
+	c := &http.Client{Timeout: 5 * time.Second}
+	resp, err := c.Get(url)
+	check(err)
+	defer resp.Body.Close()
+	_, err = io.Copy(os.Stdout, resp.Body)
+	check(err)
+	if resp.StatusCode != http.StatusOK {
+		fail("status " + resp.Status)
+	}
+}
+
+// printIPs lists the IPv4 addresses of every interface and the default route.
+func printIPs() {
+	ifaces, err := net.Interfaces()
+	check(err)
+	var out []string
+	for _, ifc := range ifaces {
+		addrs, err := ifc.Addrs()
+		check(err)
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+				out = append(out, ifc.Name+" "+n.String())
+			}
+		}
+	}
+	sort.Strings(out)
+	for _, l := range out {
+		fmt.Println(l)
+	}
+	// /proc/net/route: Iface Destination Gateway ... (hex, little endian).
+	data, err := os.ReadFile("/proc/net/route")
+	check(err)
+	for _, line := range strings.Split(string(data), "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 3 || f[1] != "00000000" {
+			continue
+		}
+		gw, err := strconv.ParseUint(f[2], 16, 32)
+		check(err)
+		fmt.Printf("default via %d.%d.%d.%d\n", gw&0xff, gw>>8&0xff, gw>>16&0xff, gw>>24&0xff)
+	}
+}
+
+// try attempts one privileged operation and returns its error.
+func try(op string) error {
+	switch op {
+	case "mount":
+		// The target must exist: otherwise the path lookup fails with
+		// ENOENT before the kernel checks CAP_SYS_ADMIN.
+		os.MkdirAll("/tmp", 0o1777)
+		err := syscall.Mount("none", "/tmp", "tmpfs", 0, "")
+		if err == nil {
+			syscall.Unmount("/tmp", syscall.MNT_DETACH)
+		}
+		return err
+	case "reboot":
+		// LINUX_REBOOT_CMD_CAD_OFF only disables Ctrl-Alt-Del: harmless.
+		return syscall.Reboot(syscall.LINUX_REBOOT_CMD_CAD_OFF)
+	case "unshare":
+		return syscall.Unshare(syscall.CLONE_NEWNS)
+	case "keyctl":
+		// KEYCTL_GET_KEYRING_ID (0) of the session keyring (-3).
+		_, _, e := syscall.Syscall(syscall.SYS_KEYCTL, 0, ^uintptr(2), 0)
+		if e != 0 {
+			return e
+		}
+		return nil
+	case "sethostname":
+		h, _ := os.Hostname()
+		return syscall.Sethostname([]byte(h))
+	case "chown":
+		return os.Lchown(self(), 1000, 1000)
+	case "rawsocket":
+		fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_ICMP)
+		if err == nil {
+			syscall.Close(fd)
+		}
+		return err
+	default:
+		fail("unknown operation " + strconv.Quote(op))
+		return nil
+	}
+}
+
+// errnoName returns "ok" for nil and the symbolic name of an errno.
+func errnoName(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	var errno syscall.Errno
+	if e, ok := err.(*os.PathError); ok {
+		err = e.Err
+	} else if e, ok := err.(*os.LinkError); ok {
+		err = e.Err
+	} else if e, ok := err.(*os.SyscallError); ok {
+		err = e.Err
+	}
+	if e, ok := err.(syscall.Errno); ok {
+		errno = e
+	} else {
+		return "error " + err.Error()
+	}
+	names := map[syscall.Errno]string{
+		syscall.EPERM: "EPERM", syscall.EACCES: "EACCES", syscall.EINVAL: "EINVAL",
+		syscall.ENOSYS: "ENOSYS", syscall.ENOENT: "ENOENT", syscall.EBUSY: "EBUSY",
+		syscall.ENOKEY: "ENOKEY", syscall.EROFS: "EROFS",
+	}
+	if n, ok := names[errno]; ok {
+		return n
+	}
+	return fmt.Sprintf("errno %d", int(errno))
+}
+
+// unixWinsize returns the rows and columns of the terminal on fd.
+func unixWinsize(fd int) ([2]uint16, error) {
+	var ws [4]uint16 // struct winsize: rows, cols, xpixel, ypixel
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws)))
+	if e != 0 {
+		return [2]uint16{}, e
+	}
+	return [2]uint16{ws[0], ws[1]}, nil
 }
 
 // self is the path of the probe binary, re-executed for children.

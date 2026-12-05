@@ -2,12 +2,17 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/image"
 	"github.com/hamoudiayoub/gocker/internal/shim"
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
@@ -31,21 +36,77 @@ type fakeShim struct {
 	stops      []stopCall
 	reconcile  func(id string) (*types.ContainerState, error) // nil: the stored state
 	reconciled []string
-	cleanupErr error
-	cleaned    []string
+	removeErr  error
+	removed    []string
 	stats      func(id string) (*types.Stats, error)
 	memTotal   int64
+	images     *fakeImages
+}
+
+// fakeImages stands for the image store and the registries.
+type fakeImages struct {
+	mu       sync.Mutex
+	stored   map[string]*types.Image // by reference as typed
+	remote   map[string]*types.Image // what Pull finds, by reference as typed
+	getErr   error
+	pullErr  error
+	progress string // written to PullOptions.Progress by Pull
+	gets     []string
+	pulls    []string
+	list     []types.Image
+	listErr  error
+}
+
+func (f *fakeImages) get(ref string) (*types.Image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gets = append(f.gets, ref)
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if img, ok := f.stored[ref]; ok {
+		return img, nil
+	}
+	return nil, fmt.Errorf("image %s: %w", ref, image.ErrNotFound)
+}
+
+func (f *fakeImages) pull(ctx context.Context, ref string, opts image.PullOptions) (*types.Image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pulls = append(f.pulls, ref)
+	if opts.Progress != nil {
+		io.WriteString(opts.Progress, f.progress)
+	}
+	if f.pullErr != nil {
+		return nil, f.pullErr
+	}
+	img, ok := f.remote[ref]
+	if !ok {
+		return nil, fmt.Errorf("manifest unknown: %s", ref)
+	}
+	f.stored[ref] = img
+	return img, nil
+}
+
+func (f *fakeImages) listAll() ([]types.Image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.list, f.listErr
 }
 
 func installFakeShim(t *testing.T) *fakeShim {
 	t.Helper()
 	f := &fakeShim{stopErr: map[string]error{}, memTotal: 8 << 30}
+	f.images = &fakeImages{stored: map[string]*types.Image{}, remote: map[string]*types.Image{}}
 	oldEuid, oldRun, oldSpawn, oldStop := geteuid, shimRun, shimSpawn, shimStop
-	oldReconcile, oldCleanup, oldStats, oldMem, oldInterval := shimReconcile, shimCleanup, readStats, hostMemTotal, statsInterval
+	oldReconcile, oldRemove, oldStats, oldMem, oldInterval := shimReconcile, shimRemove, readStats, hostMemTotal, statsInterval
+	oldGet, oldPull, oldList := imageGet, imagePull, imageList
 	t.Cleanup(func() {
 		geteuid, shimRun, shimSpawn, shimStop = oldEuid, oldRun, oldSpawn, oldStop
-		shimReconcile, shimCleanup, readStats, hostMemTotal, statsInterval = oldReconcile, oldCleanup, oldStats, oldMem, oldInterval
+		shimReconcile, shimRemove, readStats, hostMemTotal, statsInterval = oldReconcile, oldRemove, oldStats, oldMem, oldInterval
+		imageGet, imagePull, imageList = oldGet, oldPull, oldList
 	})
+	imageGet, imagePull, imageList = f.images.get, f.images.pull, f.images.listAll
 	geteuid = func() int { return 0 }
 	shimRun = func(o shim.Options) (int, error) {
 		f.mu.Lock()
@@ -79,11 +140,19 @@ func installFakeShim(t *testing.T) *fakeShim {
 		}
 		return newStore().LoadState(id)
 	}
-	shimCleanup = func(id string) error {
+	// Like shim.Remove: on success the container is gone from the store.
+	shimRemove = func(id string) error {
 		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.cleaned = append(f.cleaned, id)
-		return f.cleanupErr
+		f.removed = append(f.removed, id)
+		err := f.removeErr
+		f.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if err := newStore().Delete(id); err != nil && !errors.Is(err, container.ErrNotFound) {
+			return err
+		}
+		return nil
 	}
 	readStats = func(id string) (*types.Stats, error) {
 		f.mu.Lock()

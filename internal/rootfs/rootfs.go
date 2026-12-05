@@ -1,5 +1,6 @@
 // Package rootfs builds the container's filesystem view from inside its
-// mount namespace: private propagation, pivot_root, /proc, /dev, /sys.
+// mount namespace: private propagation, pivot_root, /proc, /dev, /sys,
+// volumes, masked and read-only paths.
 //
 // Setup is called by the init child (internal/initproc) after the go signal,
 // as root, already in its own mount namespace. It runs, in order:
@@ -10,8 +11,35 @@
 //     a read-only /sys and a read-only cgroup2 on /sys/fs/cgroup inside the
 //     new root, while host paths are still reachable for the fallbacks (host
 //     device nodes, host /sys);
-//  4. pivot_root(root, root/.oldroot), chdir("/"), detach and remove the
+//  4. bind-mount, read-write, the container's own hosts, hostname and
+//     resolv.conf (written by the shim into paths.ContainerDir(cfg.ID),
+//     see network.WriteEtcFiles) on /etc/hosts, /etc/hostname and
+//     /etc/resolv.conf; a file missing from the container directory is
+//     skipped;
+//  5. bind-mount the volumes (cfg.Volumes, whose Source is an absolute host
+//     path: internal/volume resolved named volumes), recursively
+//     (MS_BIND|MS_REC), parents before children; a read-only one is then
+//     remounted read-only, keeping the flags of its source mount (nosuid,
+//     nodev, noexec...), and so are its submounts where the kernel has
+//     mount_setattr (5.12+). A volume may not hide /proc or a path inside
+//     it (except runc's lxcfs list: /proc/cpuinfo, /proc/meminfo...);
+//  6. hide Docker's masked paths (/proc/kcore, /proc/keys,
+//     /proc/timer_list, /sys/firmware... see maskedPaths): a file is
+//     covered by /dev/null, a directory by an empty read-only tmpfs; and
+//     bind-mount Docker's read-only paths (/proc/bus, /proc/fs, /proc/irq,
+//     /proc/sys, /proc/sysrq-trigger) read-only on themselves. Paths the
+//     kernel does not provide are skipped. This comes after the volumes, so
+//     that no volume can uncover them;
+//  7. pivot_root(root, root/.oldroot), chdir("/"), detach and remove the
 //     old root.
+//
+// Mount targets missing from the root are created in it: directories for
+// /proc, /dev, /sys and directory volumes, and empty files for the /etc
+// files (with /etc itself if needed) and file volumes. With an image, they
+// land in the container's writable layer; a --rootfs directory, used in
+// place, keeps them: after a run it holds proc/, dev/, sys/ and etc/ with
+// empty hosts, hostname and resolv.conf mount targets (the files' contents
+// never reach it), plus the volumes' mount points.
 //
 // The cgroup2 mount is rooted at the root of the calling thread's cgroup
 // namespace: Setup must run on the thread that owns the container's cgroup
@@ -21,7 +49,11 @@
 //
 // Every mount point is resolved with filepath-securejoin: symlinks inside
 // the rootfs are followed as if the rootfs were "/", so a hostile rootfs
-// cannot make Gocker create or mount anything outside of it.
+// cannot make Gocker create or mount anything outside of it. Volumes,
+// masked and read-only paths are moreover mounted through an O_PATH
+// descriptor of the resolved mount point whose /proc/self/fd path is
+// checked first, so that a symlink swapped in meanwhile (a container
+// sharing the --rootfs directory or a volume) is refused.
 //
 // PHASE 1 CONTRACT — owned by the "rootfs" track. internal/initproc calls Setup.
 package rootfs
@@ -44,10 +76,12 @@ import (
 // Setup must be called by the init child, already in its own mount
 // namespace, with rootfsPath the directory that becomes "/". On return the
 // process is chrooted via pivot_root into rootfsPath with cwd "/", /proc,
-// /dev (+ /dev/pts, /dev/shm), a read-only /sys and a read-only cgroup2 on
-// /sys/fs/cgroup mounted, and the old root detached and removed. Nothing
-// propagates to the host. Call it on the thread that owns the container's
-// cgroup namespace.
+// /dev (+ /dev/pts, /dev/shm), a read-only /sys, a read-only cgroup2 on
+// /sys/fs/cgroup, the container's /etc/hosts, /etc/hostname and
+// /etc/resolv.conf (those present in paths.ContainerDir(cfg.ID)) and its
+// volumes mounted, the masked and read-only paths covered, and the old
+// root detached and removed. Nothing propagates to the host.
+// Call it on the thread that owns the container's cgroup namespace.
 func Setup(cfg *types.ContainerConfig, rootfsPath string) error {
 	if cfg == nil {
 		return errors.New("rootfs setup: nil container config")
@@ -183,15 +217,65 @@ func fileInRoot(root, dest string) (string, error) {
 	case !errors.Is(err, os.ErrNotExist):
 		return "", fmt.Errorf("stat %s for %s: %w", p, dest, err)
 	}
-	// O_EXCL: never follow a symlink that would appear in the meantime.
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
+	if err := createEmptyFile(p); err != nil {
 		return "", fmt.Errorf("create file %s for %s: %w", p, dest, err)
 	}
-	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("close %s: %w", p, err)
-	}
 	return p, nil
+}
+
+// createEmptyFile creates p as an empty regular file. O_EXCL never follows
+// a symlink that would appear in the meantime. If p appears meanwhile (a
+// concurrent container sharing a --rootfs directory creates the same mount
+// target), an existing regular file is accepted; anything else is an error.
+func createEmptyFile(p string) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		fi, lerr := os.Lstat(p)
+		if lerr == nil && fi.Mode().IsRegular() {
+			return nil
+		}
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", p, err)
+	}
+	return nil
+}
+
+// etcFiles are the files of the container directory bind-mounted on the
+// container's /etc (network.WriteEtcFiles writes them).
+var etcFiles = []string{"hosts", "hostname", "resolv.conf"}
+
+// bindSpec is a host file bind-mounted on a path of the container.
+type bindSpec struct {
+	source string // host path
+	dest   string // absolute path inside the container
+}
+
+// etcFileMounts returns the bind mounts of the etc files present in dir
+// (normally paths.ContainerDir(id)), in etcFiles order: dir/<name> on
+// /etc/<name>. A missing file (or dir) is skipped; a source that is not a
+// regular file is an error, so that nothing unexpected is mounted.
+func etcFileMounts(dir string) ([]bindSpec, error) {
+	var out []bindSpec
+	for _, name := range etcFiles {
+		src := filepath.Join(dir, name)
+		fi, err := os.Lstat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", src, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", src)
+		}
+		out = append(out, bindSpec{source: src, dest: "/etc/" + name})
+	}
+	return out, nil
 }
 
 // submountsUnder parses a /proc/<pid>/mountinfo stream and returns the mount

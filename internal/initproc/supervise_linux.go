@@ -18,13 +18,19 @@ import (
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
-// runInit starts the program as a child of init and supervises it. It
-// returns init's exit code: the program's (128+N if killed by signal N), or
-// the setup code reported on the error pipe if the program could not start.
+// runInit confines init (sys.confineInit), starts the program as a child of
+// init, as the container user (sys.startProgram), and supervises it. init
+// keeps uid 0. It returns init's exit code: the program's (128+N if killed
+// by signal N), or the setup code reported on the error pipe if the program
+// could not start.
 //
 // It runs on the main thread (see init()): the fork copies that thread's
-// namespaces, the cgroup namespace unshared by setup included.
-func runInit(errPipe io.Writer, cfg *types.ContainerConfig, path string) int {
+// namespaces, the cgroup namespace unshared by setup included, and its
+// security attributes (bounding set, no_new_privs, seccomp filter), set by
+// confineInit on that same thread. Once confined, init still forks (clone
+// without CLONE_NEW* flags), waits and kills: the filter allows them and it
+// keeps CAP_KILL for a program of another uid.
+func runInit(errPipe io.Writer, p *program, sys system) int {
 	// Subscribe before the fork: a signal that arrives while the program
 	// starts must be relayed, not handled by Go's default action (SIGTERM
 	// would make init, hence the whole container, exit 2).
@@ -47,10 +53,15 @@ func runInit(errPipe io.Writer, cfg *types.ContainerConfig, path string) int {
 		}
 	}
 
-	pid, err := startProgram(path, cfg)
+	if err := sys.confineInit(p.cfg); err != nil {
+		return report(errPipe, failf(runtime.ExitSetupFailed, "security setup of init: %w", err))
+	}
+	pid, err := sys.startProgram(p.path, p.cfg, p.user)
 	if err != nil {
-		// ForkExec returns the errno of the child's failed execve.
-		return report(errPipe, execError(path, err))
+		// ForkExec returns the errno of the child's failed execve (or of
+		// its setgroups/setgid/setuid, which do not fail: confineInit keeps
+		// CAP_SETGID and CAP_SETUID).
+		return report(errPipe, execError(p.path, err))
 	}
 	// init itself never execs, so the close-on-exec error pipe would stay
 	// open: close it now, EOF tells Resume that the program is running.
@@ -60,15 +71,19 @@ func runInit(errPipe io.Writer, cfg *types.ContainerConfig, path string) int {
 	return supervise(pid, fwd, chld, hostProcOps())
 }
 
-// startProgram forks and execs the program (path, cfg.Args, cfg.Env) with
-// init's stdio and working directory. ForkExec forks from the calling
-// thread and returns once execve has succeeded, or with its errno.
+// forkProgram forks and execs the program (path, cfg.Args, cfg.Env) with
+// init's stdio and working directory, as cred (nil: init's identity).
+// ForkExec forks from the calling thread (with clone, not clone3, which
+// the seccomp filter refuses) and returns once execve has succeeded, or
+// with its errno.
 //
 // Like tini, the child leads its own process group. With a TTY that group
 // becomes the terminal's foreground group: keys like Ctrl-C then signal the
 // program directly, and not init as well (which would relay them twice).
-func startProgram(path string, cfg *types.ContainerConfig) (int, error) {
-	sys := &syscall.SysProcAttr{Setpgid: true}
+// The child does both before it drops root (setgroups, setgid, setuid),
+// right before execve.
+func forkProgram(path string, cfg *types.ContainerConfig, cred *syscall.Credential) (int, error) {
+	sys := &syscall.SysProcAttr{Setpgid: true, Credential: cred}
 	if cfg.TTY {
 		sys.Foreground = true // tcsetpgrp on the controlling terminal
 		sys.Ctty = 0          // init's stdin: the pty slave (runtime.Start)

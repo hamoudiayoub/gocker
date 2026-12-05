@@ -77,6 +77,8 @@ func fakeShimMain(args []string) {
 		os.Exit(0)
 	}
 	newCgroups = func() cgroupManager { return &fakeCgroups{} }
+	newStorage = func() rootfsStore { return &fakeStorage{} }
+	installNetworkFakes()
 	openLog = func(string) (logSink, error) { return &fakeLog{}, nil }
 	startProcess = func(opts runtime.StartOptions) (process, error) {
 		writeObservations()

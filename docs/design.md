@@ -135,7 +135,14 @@ cmd.ExtraFiles = []*os.File{syncRead, errWrite} // fd 3 et 4 dans l'enfant
 **Piège : entrer dans un conteneur existant (`exec`).** Il faut `setns()` sur chaque
 `/proc/<pid>/ns/*`, mais `setns` dans un mount namespace échoue dans un processus multi-thread,
 donc dans tout programme Go déjà démarré. runc règle ça avec un constructeur C (cgo,
-`__attribute__((constructor))`) qui s'exécute avant le runtime Go. `internal/nsenter` fait pareil.
+`__attribute__((constructor))`) qui s'exécute avant le runtime Go.
+
+Gocker reste en Go pur (phase 5) : le blocage vient du partage du contexte de fichiers
+(CLONE_FS) entre threads. Une goroutine verrouillée sur son thread (`runtime.LockOSThread`)
+fait `unshare(CLONE_FS)`, puis `setns` dans chaque namespace (mount en dernier), et lance
+depuis ce thread un assistant `gocker exec-init` : il naît dans tous les namespaces du
+conteneur, applique utilisateur et sécurité, puis `execve`. Le thread « contaminé » n'est
+jamais réutilisé (la goroutine se termine verrouillée).
 
 ### 3.2 Racine de fichiers : ce que le conteneur peut lire
 

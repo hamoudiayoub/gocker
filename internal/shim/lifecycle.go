@@ -3,6 +3,8 @@ package shim
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,9 +19,11 @@ const ShimDiedError = "shim died"
 // errUnchanged aborts an UpdateState whose re-check found nothing to do.
 var errUnchanged = errors.New("state unchanged")
 
-// Stop sends SIGTERM to the container's PID 1, waits up to timeout for it
-// to exit, then kills the whole cgroup, and returns once the container is
-// recorded as stopped. A container that is not running is not an error.
+// Stop sends the container's stop signal (ContainerConfig.StopSignal, from
+// the image config; SIGTERM when empty or invalid) to its PID 1, waits up to
+// timeout for it to exit, then kills the whole cgroup, and returns once the
+// container is recorded as stopped. A container that is not running is not
+// an error.
 //
 // A timeout of 0 (or less) kills at once. The exit code and the stopped
 // state are recorded by the shim; if the shim turns out to be dead,
@@ -33,8 +37,8 @@ func Stop(id string, timeout time.Duration) error {
 		return nil
 	}
 	if timeout > 0 {
-		// PID 1 of a PID namespace only gets SIGTERM if it handles it.
-		err := signalProcess(st.Pid, st.PidStartTime, syscall.SIGTERM)
+		// PID 1 of a PID namespace only gets the signal if it handles it.
+		err := signalProcess(st.Pid, st.PidStartTime, stopSignalOf(id))
 		if err != nil && !errors.Is(err, container.ErrProcessGone) {
 			return fmt.Errorf("stop container %s: %w", short(id), err)
 		}
@@ -153,7 +157,44 @@ func Reconcile(id string) (*types.ContainerState, error) {
 		return nil, fmt.Errorf("reconcile container %s: %w", short(id), err)
 	}
 	if cfg, err := store.LoadConfig(id); err == nil && cfg.AutoRemove {
-		store.Delete(id)
+		Remove(id) // a failure leaves the stopped container for `gocker rm`
 	}
 	return repaired, nil
+}
+
+// stopSignalOf returns the stop signal of container id: its config's
+// StopSignal, or SIGTERM when it is empty, invalid or unreadable.
+func stopSignalOf(id string) syscall.Signal {
+	cfg, err := newStore().LoadConfig(id)
+	if err != nil {
+		return syscall.SIGTERM
+	}
+	return parseStopSignal(cfg.StopSignal)
+}
+
+// maxSignal is the highest Linux signal number (SIGRTMAX).
+const maxSignal = 64
+
+// parseStopSignal parses a stop signal like Docker: a name with or without
+// the SIG prefix, in any case ("SIGQUIT", "quit"), or a number ("3"). An
+// empty or invalid value gives SIGTERM.
+func parseStopSignal(s string) syscall.Signal {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return syscall.SIGTERM
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 1 || n > maxSignal {
+			return syscall.SIGTERM
+		}
+		return syscall.Signal(n)
+	}
+	name := strings.ToUpper(s)
+	if !strings.HasPrefix(name, "SIG") {
+		name = "SIG" + name
+	}
+	if sig := signalNum(name); sig != 0 {
+		return sig
+	}
+	return syscall.SIGTERM
 }

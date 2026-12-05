@@ -8,6 +8,11 @@ package initproc
 // execve, and for --init the fork, the signal relay and the reaping (the
 // fake init is a child subreaper, so orphans come to it as they would to
 // PID 1). The program is this test binary again, in a target mode.
+//
+// With realSecurityEnv=1, the helper applies the REAL security.Finalize or
+// security.FinalizeInit to itself (and the --init program switches user
+// for real): capabilities, no_new_privs and seccomp only ever change that
+// disposable helper and its program, never the test process.
 
 import (
 	"bufio"
@@ -16,10 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,7 +37,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/security"
 	"github.com/hamoudiayoub/gocker/internal/types"
+	"github.com/hamoudiayoub/gocker/internal/user"
 )
 
 const (
@@ -38,6 +47,8 @@ const (
 	configEnv = "GOCKER_INITPROC_TEST_CONFIG" // config.json served by the fake loader
 	logEnv    = "GOCKER_INITPROC_TEST_LOG"    // file where fake steps log their calls
 	targetEnv = "GOCKER_INITPROC_TEST_TARGET" // set in cfg.Env: this process is the exec'd program
+	// realSecurityEnv "1": the helper's security steps are the real ones.
+	realSecurityEnv = "GOCKER_INITPROC_TEST_REAL_SECURITY"
 )
 
 func TestMain(m *testing.M) {
@@ -47,21 +58,32 @@ func TestMain(m *testing.M) {
 	case mode != "":
 		os.Exit(runTarget(mode))
 	case os.Getenv(helperEnv) == "1":
-		os.Exit(run(os.Args[1:], fakeSystem(os.Getenv(configEnv), os.Getenv(logEnv))))
+		sys := fakeSystem(os.Getenv(configEnv), os.Getenv(logEnv))
+		if os.Getenv(realSecurityEnv) == "1" {
+			sys = withRealSecurity(sys, os.Getenv(logEnv))
+		}
+		os.Exit(run(os.Args[1:], sys))
 	}
 	os.Exit(m.Run())
 }
 
-// fakeSystem never touches the host: each step only logs its call.
-func fakeSystem(configPath, logPath string) system {
-	logf := func(format string, a ...any) {
-		f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+// logTo returns a function appending a line to the call log at path.
+func logTo(path string) func(format string, a ...any) {
+	return func(format string, a ...any) {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
 		if err != nil {
 			return
 		}
 		fmt.Fprintf(f, format+"\n", a...)
 		f.Close()
 	}
+}
+
+// fakeSystem never touches the host: each step only logs its call.
+func fakeSystem(configPath, logPath string) system {
+	logf := logTo(logPath)
+	// Without pivot_root, the user is looked up in the fake root itself.
+	var rootfsPath string
 	return system{
 		loadConfig: func(id string) (*types.ContainerConfig, error) {
 			logf("load %s", id)
@@ -95,9 +117,48 @@ func fakeSystem(configPath, logPath string) system {
 			case "panic":
 				panic("fake rootfs panic")
 			}
+			rootfsPath = path
 			return nil
 		},
+		lookupUser: func(spec string) (user.User, error) {
+			logf("user %q", spec)
+			return user.Resolve(spec, rootfsPath)
+		},
+		// The identity and confinement of the helper (root in WSL) and of
+		// its children never change: the steps are only logged.
+		finalize: func(cfg *types.ContainerConfig, u user.User) error {
+			logf("finalize as %d:%d groups %v", u.UID, u.GID, u.Groups)
+			return nil
+		},
+		confineInit: func(cfg *types.ContainerConfig) error {
+			logf("confine init")
+			return nil
+		},
+		startProgram: func(path string, cfg *types.ContainerConfig, u user.User) (int, error) {
+			logf("start as %d:%d groups %v", u.UID, u.GID, u.Groups)
+			return forkProgram(path, cfg, nil)
+		},
 	}
+}
+
+// withRealSecurity replaces the security steps of sys by the real ones,
+// still logged: security.Finalize, security.FinalizeInit and a program
+// started with the user's credentials.
+func withRealSecurity(sys system, logPath string) system {
+	logf := logTo(logPath)
+	sys.finalize = func(cfg *types.ContainerConfig, u user.User) error {
+		logf("finalize as %d:%d groups %v", u.UID, u.GID, u.Groups)
+		return security.Finalize(cfg, u)
+	}
+	sys.confineInit = func(cfg *types.ContainerConfig) error {
+		logf("confine init")
+		return security.FinalizeInit(cfg)
+	}
+	sys.startProgram = func(path string, cfg *types.ContainerConfig, u user.User) (int, error) {
+		logf("start as %d:%d groups %v", u.UID, u.GID, u.Groups)
+		return forkProgram(path, cfg, credential(u))
+	}
+	return sys
 }
 
 // checkTarget is the "container program": it checks what execve gave it,
@@ -118,8 +179,8 @@ func checkTarget() int {
 	if os.Getenv(runtime.InitEnv) != "" || os.Getenv(helperEnv) != "" {
 		problems = append(problems, "host environment leaked into the container")
 	}
-	if os.Getenv("FOO") != "bar" || len(os.Environ()) != 3 {
-		problems = append(problems, fmt.Sprintf("env = %q, want exactly cfg.Env", os.Environ()))
+	if os.Getenv("FOO") != "bar" || os.Getenv("HOME") != "/root" || len(os.Environ()) != 4 {
+		problems = append(problems, fmt.Sprintf("env = %q, want exactly cfg.Env and HOME=/root", os.Environ()))
 	}
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
@@ -147,6 +208,7 @@ func checkTarget() int {
 //	exit-N         exit with status N
 //	kill-self-N    kill itself with signal N
 //	ids            print "pid <pid> ppid <ppid> pgid <pgid>"
+//	env            print the environment, one variable per line, then "end"
 //	trap           print "ready", then "got <n>" for each signal received;
 //	               exit 0 after SIGTERM
 //	sleep          print "ready" and sleep, with no signal handler
@@ -154,6 +216,9 @@ func checkTarget() int {
 //	               re-parented to init and then reaped, print "reaped 3"
 //	orphan-parent  start 3 "nap" children, print their PIDs, exit at once
 //	nap            sleep 0.5 s
+//	caps           print "uid <uid>", then the CapInh, CapPrm, CapEff, CapBnd,
+//	               CapAmb, NoNewPrivs and Seccomp lines of /proc/self/status
+//	               as "<field> <value>", then "end"
 func runTarget(mode string) int {
 	if mode == "trap" || mode == "sleep" {
 		// No PID namespace here: do not outlive a fake init killed by a
@@ -171,6 +236,12 @@ func runTarget(mode string) int {
 		return 99
 	case mode == "ids":
 		fmt.Printf("pid %d ppid %d pgid %d\n", os.Getpid(), os.Getppid(), syscall.Getpgrp())
+		return 0
+	case mode == "env":
+		for _, kv := range os.Environ() {
+			fmt.Println(kv)
+		}
+		fmt.Println("end")
 		return 0
 	case mode == "trap":
 		ch := make(chan os.Signal, 16)
@@ -203,6 +274,22 @@ func runTarget(mode string) int {
 		return 0
 	case mode == "nap":
 		time.Sleep(500 * time.Millisecond)
+		return 0
+	case mode == "caps":
+		data, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("uid %d\n", os.Getuid())
+		for _, line := range strings.Split(string(data), "\n") {
+			k, v, _ := strings.Cut(line, ":")
+			switch k {
+			case "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb", "NoNewPrivs", "Seccomp":
+				fmt.Println(k, strings.TrimSpace(v))
+			}
+		}
+		fmt.Println("end")
 		return 0
 	}
 	fmt.Fprintf(os.Stderr, "unknown target mode %q\n", mode)
@@ -512,12 +599,95 @@ func TestInitExecs(t *testing.T) {
 			if code := h.wait(); code != 0 {
 				t.Fatalf("container program exited %d:\n%s", code, h.stderr.String())
 			}
-			want := "load test-id\nhostname box\nlo up\nrootfs " + filepath.Join(dir, "rootfs") + "\n"
+			want := "load test-id\nhostname box\nlo up\nrootfs " + filepath.Join(dir, "rootfs") + "\n" + `user ""` + "\n"
+			if tt.init {
+				want += "confine init\nstart as 0:0 groups [0]\n"
+			} else {
+				want += "finalize as 0:0 groups [0]\n"
+			}
 			if tt.unshare {
 				want = "unshare cgroupns\n" + want
 			}
 			if got := h.calls(); got != want {
 				t.Errorf("setup calls:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// The user is resolved in the container root (here the fake root itself,
+// as there is no pivot_root), HOME is added unless the config has one, and
+// the identity is switched (security.Finalize) right before execve or given
+// to the --init program. The fake only logs the identity: the program runs
+// as the test.
+func TestInitUser(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		passwd = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n"
+		group  = "root:x:0:\nstaff:x:50:alice\n"
+	)
+	tests := []struct {
+		name     string
+		user     string
+		env      []string
+		init     bool
+		wantHome string // HOME line seen by the program
+		wantLast string // last setup call
+	}{
+		{name: "default root", wantHome: "HOME=/root", wantLast: "finalize as 0:0 groups [0]"},
+		{name: "name", user: "alice", wantHome: "HOME=/home/alice", wantLast: "finalize as 1000:1000 groups [1000 50]"},
+		{name: "uid of a name", user: "1000", wantHome: "HOME=/home/alice", wantLast: "finalize as 1000:1000 groups [1000 50]"},
+		{name: "name and group", user: "alice:staff", wantHome: "HOME=/home/alice", wantLast: "finalize as 1000:50 groups [50]"},
+		{name: "uid without entry", user: "4242", wantHome: "HOME=/", wantLast: "finalize as 4242:0 groups [0]"},
+		{name: "explicit HOME kept", user: "alice", env: []string{"HOME=/x"}, wantHome: "HOME=/x", wantLast: "finalize as 1000:1000 groups [1000 50]"},
+		{name: "empty HOME kept", user: "alice", env: []string{"HOME="}, wantHome: "HOME=", wantLast: "finalize as 1000:1000 groups [1000 50]"},
+		{name: "--init name", user: "alice", init: true, wantHome: "HOME=/home/alice", wantLast: "start as 1000:1000 groups [1000 50]"},
+		{name: "--init default root", init: true, wantHome: "HOME=/root", wantLast: "start as 0:0 groups [0]"},
+		{name: "--init explicit HOME kept", user: "alice:staff", init: true, env: []string{"HOME=/x"}, wantHome: "HOME=/x", wantLast: "start as 1000:50 groups [50]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			mkdir(t, filepath.Join(root, "etc"))
+			for name, content := range map[string]string{"passwd": passwd, "group": group} {
+				if err := os.WriteFile(filepath.Join(root, "etc", name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := startHelper(t, &types.ContainerConfig{
+				ID:          "test-id",
+				Args:        []string{exe},
+				Env:         append([]string{targetEnv + "=env"}, tt.env...),
+				User:        tt.user,
+				NetworkMode: types.NetworkHost,
+				RootfsDir:   root,
+				Init:        tt.init,
+			})
+			h.sendGo()
+			if ie := h.report(); ie != nil {
+				t.Fatalf("error report %+v, want EOF (program started)", ie)
+			}
+			var homes []string
+			for l := h.line(); l != "end"; l = h.line() {
+				if strings.HasPrefix(l, "HOME=") {
+					homes = append(homes, l)
+				}
+			}
+			if len(homes) != 1 || homes[0] != tt.wantHome {
+				t.Errorf("program's HOME = %q, want exactly %q", homes, tt.wantHome)
+			}
+			if code := h.wait(); code != 0 {
+				t.Fatalf("exit code %d; stderr:\n%s", code, h.stderr.String())
+			}
+			calls := strings.Split(strings.TrimSpace(h.calls()), "\n")
+			if want := fmt.Sprintf("user %q", tt.user); !slices.Contains(calls, want) {
+				t.Errorf("setup calls lack %q:\n%s", want, h.calls())
+			}
+			if last := calls[len(calls)-1]; last != tt.wantLast {
+				t.Errorf("last setup call = %q, want %q", last, tt.wantLast)
 			}
 		})
 	}
@@ -676,6 +846,10 @@ func TestInitFailures(t *testing.T) {
 	if err := os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Executable by its owner (the test's uid) only.
+	ownerOnly := mkdir(t, filepath.Join(dir, "owner-only"))
+	writeFile(t, filepath.Join(ownerOnly, "mine"), 0o700)
+	otherUID := strconv.Itoa(os.Getuid() + 4242)
 
 	tests := []struct {
 		name     string
@@ -743,6 +917,48 @@ func TestInitFailures(t *testing.T) {
 			wantCode: 126, wantMsg: "permission denied",
 		},
 		{
+			name:     "unknown user",
+			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, User: "nobody2"},
+			wantCode: 125, wantMsg: "unable to find user nobody2: no matching entries in passwd file",
+			wantLog: []string{`user "nobody2"`},
+			notLog:  []string{"finalize as", "start as"},
+		},
+		{
+			name:     "--init: unknown user",
+			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, User: "nobody2", Init: true},
+			wantCode: 125, wantMsg: "unable to find user nobody2: no matching entries in passwd file",
+			notLog: []string{"finalize as", "start as", "confine init"},
+		},
+		{
+			name:     "unknown group",
+			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, User: "0:nogroup"},
+			wantCode: 125, wantMsg: "unable to find group nogroup: no matching entries in group file",
+			notLog: []string{"finalize as", "start as", "confine init"},
+		},
+		{
+			name:     "uid out of range",
+			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, User: "4294967295"},
+			wantCode: 125, wantMsg: "uids and gids must be in range",
+		},
+		{
+			// The user is looked up right after the rootfs, before chdir.
+			name:     "unknown user and missing working directory",
+			cfg:      types.ContainerConfig{Args: []string{"/bin/true"}, User: "nobody2", WorkingDir: filepath.Join(dir, "nope")},
+			wantCode: 125, wantMsg: "unable to find user nobody2",
+		},
+		{
+			name:     "only a match the user may not execute",
+			cfg:      types.ContainerConfig{Args: []string{"mine"}, Env: []string{"PATH=" + ownerOnly}, User: otherUID},
+			wantCode: 126, wantMsg: "permission denied",
+			notLog: []string{"finalize as", "start as", "confine init"},
+		},
+		{
+			name:     "--init: only a match the user may not execute",
+			cfg:      types.ContainerConfig{Args: []string{"mine"}, Env: []string{"PATH=" + ownerOnly}, User: otherUID, Init: true},
+			wantCode: 126, wantMsg: "permission denied",
+			notLog: []string{"finalize as", "start as", "confine init"},
+		},
+		{
 			name: "host network and default rootfs",
 			cfg: types.ContainerConfig{Args: []string{"no-such-command"}, Env: []string{"PATH=" + empty},
 				NetworkMode: types.NetworkHost},
@@ -807,4 +1023,115 @@ func TestRunRefusesManualInvocation(t *testing.T) {
 			t.Errorf("run(%q) = %d, want 1", args, code)
 		}
 	}
+}
+
+// capsReport reads the output of the "caps" target, up to "end".
+func (h *helper) capsReport() map[string]string {
+	h.t.Helper()
+	out := map[string]string{}
+	for l := h.line(); l != "end"; l = h.line() {
+		k, v, _ := strings.Cut(l, " ")
+		out[k] = v
+	}
+	return out
+}
+
+// startRealSecurity starts a fake init with the real security steps, for
+// this test binary as the program in target mode.
+func startRealSecurity(t *testing.T, mode string, init bool, userSpec string, capDrop []string) *helper {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := startHelper(t, &types.ContainerConfig{
+		ID:          "test-id",
+		Args:        []string{exe},
+		Env:         []string{targetEnv + "=" + mode},
+		User:        userSpec,
+		CapDrop:     capDrop,
+		NetworkMode: types.NetworkHost,
+		RootfsDir:   t.TempDir(), // no /etc/passwd: uid 1000 gets gid 0
+		Init:        init,
+	}, realSecurityEnv+"=1")
+	h.sendGo()
+	if ie := h.report(); ie != nil {
+		t.Fatalf("error report %+v, want EOF (program started); stderr:\n%s", ie, h.stderr.String())
+	}
+	return h
+}
+
+// With the real security steps (security.Finalize before execve, or
+// security.FinalizeInit before the --init fork), the program has the same
+// capabilities, no_new_privs and seccomp mode with and without --init, as
+// root and as another user; --init still starts a non-root program when the
+// container has no capability at all (init keeps CAP_SETUID and CAP_SETGID).
+func TestInitRealSecurity(t *testing.T) {
+	const (
+		zero     = "0000000000000000"
+		docker14 = "00000000a80425fb"
+	)
+	confined := func(uid, eff, bnd string) map[string]string {
+		return map[string]string{
+			"uid": uid, "CapInh": zero, "CapPrm": eff, "CapEff": eff, "CapBnd": bnd, "CapAmb": zero,
+			"NoNewPrivs": "1", "Seccomp": "2",
+		}
+	}
+	tests := []struct {
+		name    string
+		user    string
+		capDrop []string
+		want    map[string]string
+	}{
+		{name: "root", want: confined("0", docker14, docker14)},
+		{name: "uid 1000", user: "1000", want: confined("1000", zero, docker14)},
+		{name: "root without capabilities", capDrop: []string{"ALL"}, want: confined("0", zero, zero)},
+		{name: "uid 1000 without capabilities", user: "1000", capDrop: []string{"ALL"}, want: confined("1000", zero, zero)},
+	}
+	for _, tt := range tests {
+		for _, init := range []bool{false, true} {
+			name := tt.name
+			if init {
+				name = "--init " + name
+			}
+			t.Run(name, func(t *testing.T) {
+				h := startRealSecurity(t, "caps", init, tt.user, tt.capDrop)
+				if got := h.capsReport(); !maps.Equal(got, tt.want) {
+					t.Errorf("program's status:\n%v\nwant:\n%v", got, tt.want)
+				}
+				if code := h.wait(); code != 0 {
+					t.Errorf("exit code %d; stderr:\n%s", code, h.stderr.String())
+				}
+			})
+		}
+	}
+}
+
+// Confined, init still relays signals to a program of another uid (it keeps
+// CAP_KILL even when the container has no capability) and reaps orphans.
+func TestInitRealSecuritySupervises(t *testing.T) {
+	t.Run("relay to uid 1000", func(t *testing.T) {
+		h := startRealSecurity(t, "trap", true, "1000", []string{"ALL"})
+		if got := h.line(); got != "ready" {
+			t.Fatalf("program said %q, want ready", got)
+		}
+		for _, sig := range []syscall.Signal{syscall.SIGUSR1, syscall.SIGTERM} {
+			h.signal(sig)
+			if got, want := h.line(), fmt.Sprintf("got %d", sig); got != want {
+				t.Errorf("after %v: program said %q, want %q; stderr:\n%s", sig, got, want, h.stderr.String())
+			}
+		}
+		if code := h.wait(); code != 0 {
+			t.Errorf("init exited %d, want 0; stderr:\n%s", code, h.stderr.String())
+		}
+	})
+	t.Run("reap orphans", func(t *testing.T) {
+		h := startRealSecurity(t, "orphans", true, "", nil)
+		if got := h.line(); got != "reaped 3" {
+			t.Errorf("program said %q, want %q; stderr:\n%s", got, "reaped 3", h.stderr.String())
+		}
+		if code := h.wait(); code != 0 {
+			t.Errorf("init exited %d, want 0; stderr:\n%s", code, h.stderr.String())
+		}
+	})
 }

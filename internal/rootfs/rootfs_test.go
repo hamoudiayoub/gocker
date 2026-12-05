@@ -13,8 +13,6 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
 func TestDefaultDevices(t *testing.T) {
@@ -347,17 +345,6 @@ func TestSetupNilConfig(t *testing.T) {
 	// Returns before any system call.
 	if err := Setup(nil, "/nonexistent"); err == nil {
 		t.Error("Setup(nil): want an error")
-	}
-}
-
-func TestVolumesRefusedUntilImplemented(t *testing.T) {
-	cfg := &types.ContainerConfig{}
-	if err := mountVolumes(t.TempDir(), cfg); err != nil {
-		t.Errorf("mountVolumes without volumes: %v", err)
-	}
-	cfg.Volumes = []types.VolumeMount{{Source: "/src", Destination: "/dst"}}
-	if err := mountVolumes(t.TempDir(), cfg); err == nil {
-		t.Error("mountVolumes with volumes: want an error until phase 5")
 	}
 }
 

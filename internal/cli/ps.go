@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/firewall"
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
@@ -28,9 +29,10 @@ func newPsCmd() *cobra.Command {
 	return cmd
 }
 
-// listContainers prints the containers, newest first. Containers recorded
-// as running go through shim.Reconcile first, so that one whose shim died
-// shows as stopped.
+// listContainers prints the containers, newest first, with Docker's
+// columns: CONTAINER ID, IMAGE, COMMAND, CREATED, STATUS, PORTS, NAMES.
+// Containers recorded as running go through shim.Reconcile first, so that
+// one whose shim died shows as stopped.
 func listContainers(store *container.Store, out, errOut io.Writer, all, quiet bool, now time.Time) error {
 	list, err := store.List()
 	if err != nil {
@@ -59,17 +61,28 @@ func listContainers(store *container.Store, out, errOut io.Writer, all, quiet bo
 		return nil
 	}
 	w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "CONTAINER ID\tIMAGE\tCOMMAND\tCREATED\tSTATUS\tNAMES")
+	fmt.Fprintln(w, "CONTAINER ID\tIMAGE\tCOMMAND\tCREATED\tSTATUS\tPORTS\tNAMES")
 	for _, c := range shown {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			shortID(c.Config.ID),
 			imageColumn(c.Config),
 			formatCommand(c.Config.Args),
 			ago(createdTime(c), now),
 			statusString(c.State, now),
+			portsColumn(c),
 			c.Config.Name)
 	}
 	return w.Flush()
+}
+
+// portsColumn renders the published ports of a running (or paused)
+// container like Docker ("0.0.0.0:8080->80/tcp, ..."); a container that is
+// not up publishes nothing.
+func portsColumn(c container.Container) string {
+	if !isUp(c.State) {
+		return ""
+	}
+	return firewall.FormatPorts(c.Config.Ports)
 }
 
 // imageColumn is the image reference, or the rootfs directory for --rootfs containers.

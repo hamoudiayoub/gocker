@@ -47,8 +47,12 @@ type PortMapping struct {
 	Protocol string `json:"protocol"`
 }
 
-// VolumeMount is a bind mount from the host into the container (-v src:dst[:ro]).
+// VolumeMount is a bind mount from the host into the container: a host
+// directory (-v /src:/dst[:ro]) or a named volume (-v name:/dst[:ro]).
 type VolumeMount struct {
+	// Name is the named volume ("data" in -v data:/dst), empty for a host
+	// path. Source is then <root>/volumes/<name>/_data (phase 5).
+	Name string `json:"name,omitempty"`
 	// Source is an absolute host path.
 	Source string `json:"source"`
 	// Destination is an absolute path inside the container.
@@ -80,9 +84,13 @@ type ContainerConfig struct {
 	Env []string `json:"env,omitempty"`
 	// WorkingDir is the initial directory inside the container ("/" if empty).
 	WorkingDir string `json:"workingDir,omitempty"`
-	// User is "", "name", "uid", "uid:gid" or "name:group" (phase 5).
+	// User is "", "name", "uid", "uid:gid" or "name:group", resolved by init
+	// against the container's /etc/passwd and /etc/group (phase 3).
 	User     string `json:"user,omitempty"`
 	Hostname string `json:"hostname"`
+	// StopSignal is sent by `gocker stop` before the timeout ("SIGQUIT",
+	// "15"...); empty means SIGTERM. Comes from the image config (phase 3).
+	StopSignal string `json:"stopSignal,omitempty"`
 
 	// TTY allocates a pseudo-terminal (-t); Interactive keeps stdin open (-i).
 	TTY         bool `json:"tty,omitempty"`
@@ -100,6 +108,19 @@ type ContainerConfig struct {
 	Ports       []PortMapping `json:"ports,omitempty"`
 	Volumes     []VolumeMount `json:"volumes,omitempty"`
 	Resources   Resources     `json:"resources"`
+
+	// Security (phase 5). The zero value is the secure default: Docker's 14
+	// capabilities, no_new_privs set, the default seccomp filter.
+	//
+	// CapAdd and CapDrop adjust the default capability set ("CAP_NET_ADMIN",
+	// "ALL"), like --cap-add / --cap-drop.
+	CapAdd  []string `json:"capAdd,omitempty"`
+	CapDrop []string `json:"capDrop,omitempty"`
+	// Seccomp is "" (default filter) or "unconfined" (--security-opt seccomp=unconfined).
+	Seccomp string `json:"seccomp,omitempty"`
+	// AllowNewPrivileges leaves no_new_privs unset, so setuid binaries and
+	// file capabilities work (--security-opt no-new-privileges=false).
+	AllowNewPrivileges bool `json:"allowNewPrivileges,omitempty"`
 
 	CreatedAt time.Time `json:"createdAt"`
 }
@@ -165,6 +186,7 @@ type ImageConfig struct {
 	Cmd        []string `json:"cmd,omitempty"`
 	WorkingDir string   `json:"workingDir,omitempty"`
 	User       string   `json:"user,omitempty"`
+	StopSignal string   `json:"stopSignal,omitempty"`
 }
 
 // Image is an image stored locally (phase 3).

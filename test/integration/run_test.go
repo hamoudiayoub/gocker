@@ -69,7 +69,9 @@ func TestDefaultHostnameIsShortID(t *testing.T) {
 
 func TestRootListing(t *testing.T) {
 	e := newEnv(t)
-	want := []string{"dev", "probe", "proc", "sys"}
+	// etc holds the mount targets of /etc/hosts, /etc/hostname and
+	// /etc/resolv.conf (phase 4), created in the rootfs if missing.
+	want := []string{"dev", "etc", "probe", "proc", "sys"}
 	r := e.runProbe(nil, "ls", "/")
 	if got := lines(r.stdout); r.code != 0 || !reflect.DeepEqual(got, want) {
 		t.Errorf("ls / = %q, want %q\n%s", got, want, r)
@@ -117,9 +119,21 @@ func TestDevContents(t *testing.T) {
 	}
 }
 
+// Phase 5 masks: each is mounted only when the kernel provides the path, so
+// it is expected exactly when the same path exists on the host.
+var (
+	// maskedDirs get an empty read-only tmpfs.
+	maskedDirs = []string{"/proc/acpi", "/proc/asound", "/proc/scsi", "/sys/firmware", "/sys/devices/virtual/powercap"}
+	// maskedFiles get the container's /dev/null bound on top.
+	maskedFiles = []string{"/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/timer_list", "/proc/timer_stats"}
+	// readOnlyPaths are bound on themselves read-only.
+	readOnlyPaths = []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"}
+)
+
 // TestContainerMounts checks the container's own mount table: exactly the
 // rootfs, /proc, /dev, /dev/pts, /dev/shm, a read-only /sys and a read-only
-// /sys/fs/cgroup; nothing from the host and no leftover old root.
+// /sys/fs/cgroup, the /etc files, and the phase 5 masks; nothing from the
+// host and no leftover old root.
 func TestContainerMounts(t *testing.T) {
 	e := newEnv(t)
 	r := e.runProbe(nil, "cat", "/proc/self/mountinfo")
@@ -133,6 +147,19 @@ func TestContainerMounts(t *testing.T) {
 	want := map[string]bool{
 		"/": true, "/proc": true, "/dev": true, "/dev/pts": true, "/dev/shm": true, "/sys": true,
 		"/sys/fs/cgroup": true, // phase 2: the container's own cgroup2, read-only
+		// phase 4: per-container files bind-mounted on /etc
+		"/etc/hosts": true, "/etc/hostname": true, "/etc/resolv.conf": true,
+	}
+	mustBeRO := map[string]bool{"/sys": true, "/sys/fs/cgroup": true}
+	for _, group := range [][]string{maskedDirs, maskedFiles, readOnlyPaths} {
+		for _, p := range group {
+			if _, err := os.Lstat(p); err == nil {
+				want[p] = true
+			}
+		}
+	}
+	for _, p := range append(append([]string{}, maskedDirs...), readOnlyPaths...) {
+		mustBeRO[p] = true
 	}
 	got := map[string]bool{}
 	for _, line := range lines(r.stdout) {
@@ -146,7 +173,7 @@ func TestContainerMounts(t *testing.T) {
 		if !want[mp] && !devices[mp] {
 			t.Errorf("unexpected mount in the container: %s", line)
 		}
-		if (mp == "/sys" || mp == "/sys/fs/cgroup") && !slices.Contains(opts, "ro") {
+		if mustBeRO[mp] && !slices.Contains(opts, "ro") {
 			t.Errorf("%s is not read-only: %s", mp, line)
 		}
 	}
@@ -239,10 +266,17 @@ func TestInteractiveStdin(t *testing.T) {
 
 func TestNetworkNone(t *testing.T) {
 	e := newEnv(t)
-	for _, flags := range [][]string{nil, {"--network", "none"}} {
-		r := e.runProbe(flags, "ls", "/sys/class/net")
-		if got := lines(r.stdout); r.code != 0 || !reflect.DeepEqual(got, []string{"lo"}) {
-			t.Errorf("flags %q: want only lo, got %q\n%s", flags, got, r)
+	tests := []struct {
+		flags []string
+		want  []string
+	}{
+		{nil, []string{"eth0", "lo"}}, // phase 4: bridge is the default
+		{[]string{"--network", "none"}, []string{"lo"}},
+	}
+	for _, tt := range tests {
+		r := e.runProbe(tt.flags, "ls", "/sys/class/net")
+		if got := lines(r.stdout); r.code != 0 || !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("flags %q: want %q, got %q\n%s", tt.flags, tt.want, got, r)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/hamoudiayoub/gocker/internal/cli"
 	"github.com/hamoudiayoub/gocker/internal/initproc"
+	"github.com/hamoudiayoub/gocker/internal/nsenter"
 	"github.com/hamoudiayoub/gocker/internal/shim"
 )
 
@@ -19,6 +20,9 @@ func main() {
 		case "shim":
 			// Detached supervisor started by `run -d` (shim.Spawn).
 			shim.Main(os.Args[2:]) // never returns
+		case nsenter.ChildCommand:
+			// `gocker exec` helper, already inside the container's namespaces.
+			nsenter.ChildMain(os.Args[2:]) // never returns
 		}
 	}
 	os.Exit(cli.Execute())

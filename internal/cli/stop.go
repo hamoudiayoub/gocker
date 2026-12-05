@@ -17,7 +17,7 @@ func newStopCmd() *cobra.Command {
 	var seconds int
 	cmd := &cobra.Command{
 		Use:   "stop [-t seconds] <container>...",
-		Short: "Stop one or more running containers (SIGTERM, then SIGKILL after a grace period)",
+		Short: "Stop one or more running containers (the image stop signal, SIGTERM by default, then SIGKILL after a grace period)",
 		Args:  wrapArgs(cobra.MinimumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if seconds < 0 {

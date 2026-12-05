@@ -15,7 +15,8 @@ mechanisms are grouped so several agents can work on one phase in parallel.
 | 6 | Robustness and presentation | 9 | CI integration tests · leak and chaos tests · benchmarks, README | v1.0 |
 | 7 | Bonus | — | daemon + REST API · `gocker build` · rootless | v1.x |
 
-**Status:** Phase 1 done (v0.1), Phase 2 done (v0.2). Next: Phase 3.
+**Status:** Phases 1–5 done: v0.1, v0.2, then v0.5 (phases 3, 4 and 5 were verified
+and landed together). Next: Phase 6.
 
 ## Phase 1 — Isolated process with its own root (v0.1)
 
@@ -70,23 +71,38 @@ isolation, the root listing and that no mount leaks onto the host.
 - `internal/storage`: content-addressed blobs and layers, whiteout conversion
   (`.wh.` → 0/0 char device, `.wh..wh..opq` → `trusted.overlay.opaque`), path
   traversal protection (`filepath-securejoin`), overlay mount per container.
-- `run <image>` applies Entrypoint, Cmd, Env, WorkingDir, User from the image config.
+- `gocker pull`, `gocker images`; `run <image>` auto-pulls and applies Entrypoint, Cmd, Env,
+  WorkingDir, User and StopSignal from the image config; `--entrypoint`, `-u/--user`.
+- `internal/user`: user and group resolution against the container's /etc/passwd and
+  /etc/group; init switches identity right before execve and sets HOME.
+- Integration tests pull from a local test registry (`test/integration/registry_test.go`)
+  built in memory, so they need no Docker Hub access; real images only with `GOCKER_IT_HUB=1`.
 - Demo: `run nginx`, `run redis`, `run python:3.12-slim python -c 'print(1)'`.
 
 ## Phase 4 — Networking (v0.4)
 
-- `internal/network`: bridge `gocker0` 10.88.0.1/16, ip_forward, MASQUERADE,
+- `internal/network` (netlink, no `ip` binary): bridge `gocker0` 10.88.0.1/16, ip_forward,
   IPAM in `ipam.json` under flock, veth pair, `eth0` in the container netns, default route,
-  `-p` DNAT (+ localhost access), `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`.
-- Default network mode becomes `bridge`.
+  `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` bind-mounted by rootfs.
+- `internal/firewall` (nftables over netlink, no `iptables` binary — design §3.6 assumed
+  iptables; WSL and recent distributions ship nftables only): table `gocker` with
+  masquerade of the subnet and `-p` DNAT from outside and from the host (127.0.0.1 via
+  route_localnet). Rules are tagged with the container ID for crash-safe cleanup.
+- Default network mode becomes `bridge`; `ps` gains a PORTS column.
 - Demo: `apk add curl` works; `curl localhost:8080` reaches nginx; two containers ping each other.
 
 ## Phase 5 — Interaction and security (v0.5)
 
-- `internal/nsenter`: cgo constructor that `setns`es before the Go runtime starts; `exec`.
-- `-it` with a pty (`creack/pty`, raw mode via `x/term`), `-v` bind mounts, `-e`.
-- `internal/security`: 14 default capabilities, all five sets, `PR_SET_NO_NEW_PRIVS`,
-  masked and read-only `/proc` paths, user switching; seccomp as a bonus.
+- `internal/nsenter`: `exec` in pure Go, without the cgo constructor of design §3.1: a
+  goroutine locked to its OS thread unshares CLONE_FS, setns()es into the container's
+  namespaces and forks a gocker helper there (born in the container's cgroup), which
+  applies user and security and execve()s the command. Keeps the build cgo-free, so it
+  still cross-compiles from Windows.
+- `-it` with a pty (`internal/tty`: `creack/pty`, raw mode via `x/term`, SIGWINCH resize).
+- `-v` host paths and named volumes (`internal/volume`, `gocker volume create|ls|inspect|rm`).
+- `internal/security`: 14 default capabilities (bounding, effective, permitted, inheritable,
+  ambient), `--cap-add/--cap-drop`, `PR_SET_NO_NEW_PRIVS`, a pure-Go seccomp BPF filter
+  (`--security-opt seccomp=unconfined` to disable); masked and read-only `/proc` paths.
 - Demo: `exec -it web sh`; a volume survives `rm`; `mount`, `reboot`, `cat /proc/kcore` fail.
 
 ## Phase 6 — Robustness and presentation (v1.0)

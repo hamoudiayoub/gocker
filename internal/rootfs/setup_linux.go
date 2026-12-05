@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/hamoudiayoub/gocker/internal/paths"
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
@@ -47,12 +48,13 @@ func setup(cfg *types.ContainerConfig, rootfsPath string) error {
 	if err := mountVolumes(root, cfg); err != nil {
 		return err
 	}
-
-	// 4. Switch roots and get rid of the old one.
-	if err := pivotRoot(root); err != nil {
+	// Last, so that no volume can uncover a masked or read-only path.
+	if err := maskPaths(root); err != nil {
 		return err
 	}
-	return maskPaths(cfg)
+
+	// 4. Switch roots and get rid of the old one.
+	return pivotRoot(root)
 }
 
 // mountInRoot creates the mount point of m inside root and mounts m on it.
@@ -251,31 +253,30 @@ func mkdirOldRoot(p string) error {
 	return nil
 }
 
-// mountEtcFiles is the hook for /etc/hostname, /etc/hosts and
-// /etc/resolv.conf, prepared on the host and bind-mounted before pivot_root.
-//
-// TODO(phase4): bind-mount the files written by the shim (fileInRoot + MS_BIND).
+// mountEtcFiles bind-mounts, read-write, the hosts, hostname and
+// resolv.conf files the shim wrote into the container directory on
+// /etc/hosts, /etc/hostname and /etc/resolv.conf, before pivot_root while
+// the container directory is reachable. Each target is created in the root
+// if missing (an empty file, through securejoin like every mount target).
+// A file missing from the container directory is skipped. Writes from the
+// container go to its own copy, never to the host's /etc or to the root
+// (shared by every container of a --rootfs directory or an image).
 func mountEtcFiles(root string, cfg *types.ContainerConfig) error {
-	return nil
-}
-
-// mountVolumes is the hook for -v bind mounts, done before pivot_root while
-// the host sources are reachable. Volumes are refused until then rather than
-// silently ignored.
-//
-// TODO(phase5): securejoin each Destination, MS_BIND|MS_REC, remount ro when ReadOnly.
-func mountVolumes(root string, cfg *types.ContainerConfig) error {
-	if len(cfg.Volumes) > 0 {
-		return fmt.Errorf("volumes are not supported yet (%d requested)", len(cfg.Volumes))
+	if cfg.ID == "" {
+		return nil
 	}
-	return nil
-}
-
-// maskPaths is the hook for masked and read-only /proc paths, applied after
-// pivot_root.
-//
-// TODO(phase5): bind /dev/null over /proc/kcore, /proc/keys, /proc/timer_list;
-// remount /proc/sys, /proc/sysrq-trigger, /proc/irq, /proc/bus read-only.
-func maskPaths(cfg *types.ContainerConfig) error {
+	mounts, err := etcFileMounts(paths.ContainerDir(cfg.ID))
+	if err != nil {
+		return fmt.Errorf("mount /etc files: %w", err)
+	}
+	for _, m := range mounts {
+		target, err := fileInRoot(root, m.dest)
+		if err != nil {
+			return fmt.Errorf("mount %s: %w", m.dest, err)
+		}
+		if err := unix.Mount(m.source, target, "", unix.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind-mount %s on %s (%s): %w", m.source, m.dest, target, err)
+		}
+	}
 	return nil
 }

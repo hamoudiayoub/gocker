@@ -26,15 +26,16 @@ func TestBuildEnv(t *testing.T) {
 		flags []string
 		want  []string
 	}{
-		{"defaults", nil, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "HOME=/root"}},
-		{"user vars in order", []string{"B=2", "A=1"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "B=2", "A=1", "HOME=/root"}},
-		{"later wins, first position kept", []string{"A=1", "B=2", "A=3"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "A=3", "B=2", "HOME=/root"}},
-		{"value with =", []string{"OPTS=a=b=c"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "OPTS=a=b=c", "HOME=/root"}},
-		{"empty value", []string{"EMPTY="}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "EMPTY=", "HOME=/root"}},
-		{"copy from host", []string{"TERM", "UNSET_VAR", "LANG"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "TERM=xterm", "LANG=C.UTF-8", "HOME=/root"}},
+		// No HOME: init sets it from the container's /etc/passwd.
+		{"defaults", nil, []string{"PATH=" + defaultPath, "HOSTNAME=abc"}},
+		{"user vars in order", []string{"B=2", "A=1"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "B=2", "A=1"}},
+		{"later wins, first position kept", []string{"A=1", "B=2", "A=3"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "A=3", "B=2"}},
+		{"value with =", []string{"OPTS=a=b=c"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "OPTS=a=b=c"}},
+		{"empty value", []string{"EMPTY="}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "EMPTY="}},
+		{"copy from host", []string{"TERM", "UNSET_VAR", "LANG"}, []string{"PATH=" + defaultPath, "HOSTNAME=abc", "TERM=xterm", "LANG=C.UTF-8"}},
 		{"overrides", []string{"HOME=/home/me", "PATH=/bin", "HOSTNAME=custom"}, []string{"PATH=/bin", "HOSTNAME=custom", "HOME=/home/me"}},
 	} {
-		got, err := buildEnv(tc.flags, "abc", lookup)
+		got, err := buildEnv(nil, tc.flags, "abc", lookup)
 		if err != nil {
 			t.Errorf("%s: %v", tc.name, err)
 			continue
@@ -44,7 +45,7 @@ func TestBuildEnv(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"=x", "", "A=\x00"} {
-		if _, err := buildEnv([]string{bad}, "abc", lookup); err == nil {
+		if _, err := buildEnv(nil, []string{bad}, "abc", lookup); err == nil {
 			t.Errorf("buildEnv(%q) succeeded, want error", bad)
 		}
 	}
@@ -75,22 +76,24 @@ func TestParseRunArgs(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(o.args, []string{"echo", "hi"}) {
 		t.Errorf("-- separator: %+v, %v", o, err)
 	}
-	if o.network != types.NetworkNone {
-		t.Errorf("default network = %q, want none", o.network)
+	if o.network != types.NetworkBridge || o.ports != nil {
+		t.Errorf("default network = %q, ports %v; want bridge without ports", o.network, o.ports)
 	}
 
 	for _, tc := range []struct {
 		argv []string
 		want string
 	}{
-		{[]string{"--rootfs", "/r"}, "requires a command"},
-		{[]string{}, "requires --rootfs <dir> and a command"},
-		{[]string{"alpine", "sh"}, "images arrive in phase 3; use --rootfs <dir>"},
-		{[]string{"--name", "x", "alpine"}, "images arrive in phase 3"},
-		{[]string{"--rootfs", "/r", "-it", "sh"}, "-t/--tty is not supported yet (phase 5)"},
-		{[]string{"--rootfs", "/r", "-p", "8080:80", "sh"}, "-p/--publish is not supported yet (phase 4)"},
-		{[]string{"--rootfs", "/r", "-v", "/a:/b", "sh"}, "-v/--volume is not supported yet (phase 5)"},
-		{[]string{"--rootfs", "/r", "-u", "root", "sh"}, "-u/--user is not supported yet (phase 5)"},
+		{[]string{"--rootfs", "/r"}, `"gocker run --rootfs" requires a command`},
+		{[]string{}, `"gocker run" requires an image`},
+		{[]string{"--name", "x"}, `"gocker run" requires an image`},
+		{[]string{"", "sh"}, "the image name must not be empty"},
+		{[]string{"--rootfs", "/r", "-dit", "sh"}, "cannot be used together"},
+		{[]string{"--rootfs", "/r", "--security-opt", "apparmor=unconfined", "sh"}, `invalid --security-opt "apparmor=unconfined"`},
+		{[]string{"-u", "a:b:c", "alpine"}, "invalid -u/--user"},
+		{[]string{"-u", ":0", "alpine"}, "invalid -u/--user"},
+		{[]string{"-u", "0:", "alpine"}, "invalid -u/--user"},
+		{[]string{"--user", "my user", "alpine"}, "invalid -u/--user"},
 		{[]string{"--rootfs", "/r", "-d", "-i", "sh"}, "-d/--detach and -i/--interactive cannot be used together"},
 		{[]string{"--rootfs", "/r", "-di", "sh"}, "cannot be used together"},
 		{[]string{"--rootfs", "/r", "-m", "abc", "sh"}, "-m/--memory: invalid memory limit"},
@@ -102,8 +105,7 @@ func TestParseRunArgs(t *testing.T) {
 		{[]string{"--rootfs", "/r", "--pids-limit", "0", "sh"}, "invalid --pids-limit value 0"},
 		{[]string{"--rootfs", "/r", "--pids-limit", "-3", "sh"}, "invalid --pids-limit value -3"},
 		{[]string{"--rootfs", "/r", "--pids-limit", "many", "sh"}, `invalid argument "many" for "--pids-limit"`},
-		{[]string{"--rootfs", "/r", "--network", "bridge", "sh"}, "not supported yet (phase 4)"},
-		{[]string{"--rootfs", "/r", "--network", "weird", "sh"}, `invalid --network "weird"`},
+		{[]string{"--rootfs", "/r", "--network", "weird", "sh"}, `invalid --network "weird": use bridge, none or host`},
 		{[]string{"--rootfs", "/r", "-w", "rel/dir", "sh"}, "must be an absolute path"},
 		{[]string{"--rootfs", "/r", "--name", "bad name", "sh"}, "invalid container name"},
 		{[]string{"--rootfs", "/r", "--name", "-x", "sh"}, "invalid container name"},
@@ -150,7 +152,7 @@ func TestBuildConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	cfg, err := o.buildConfig(now, func(string) (string, bool) { return "", false })
+	cfg, err := o.buildConfig(now, func(string) (string, bool) { return "", false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,11 +162,12 @@ func TestBuildConfig(t *testing.T) {
 	if cfg.Hostname != cfg.ID[:12] {
 		t.Errorf("hostname = %q, want short ID %q", cfg.Hostname, cfg.ID[:12])
 	}
-	wantEnv := []string{"PATH=" + defaultPath, "HOSTNAME=" + cfg.ID[:12], "FOO=bar", "HOME=/root"}
+	wantEnv := []string{"PATH=" + defaultPath, "HOSTNAME=" + cfg.ID[:12], "FOO=bar"} // no HOME
 	if !reflect.DeepEqual(cfg.Env, wantEnv) {
 		t.Errorf("env = %q, want %q", cfg.Env, wantEnv)
 	}
-	if cfg.RootfsDir != "/r" || cfg.NetworkMode != "none" || cfg.Image != "" || cfg.TTY || cfg.Detach ||
+	if cfg.RootfsDir != "/r" || cfg.NetworkMode != "bridge" || cfg.Ports != nil || cfg.Image != "" || cfg.ImageDigest != "" ||
+		cfg.DiffIDs != nil || cfg.User != "" || cfg.StopSignal != "" || cfg.WorkingDir != "" || cfg.TTY || cfg.Detach ||
 		cfg.Init || cfg.AutoRemove || cfg.Resources != (types.Resources{}) ||
 		!reflect.DeepEqual(cfg.Args, []string{"/bin/sh", "-c", "true"}) || !cfg.CreatedAt.Equal(now) {
 		t.Errorf("config = %+v", cfg)
@@ -174,7 +177,7 @@ func TestBuildConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err = o.buildConfig(now, func(string) (string, bool) { return "", false })
+	cfg, err = o.buildConfig(now, func(string) (string, bool) { return "", false }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +332,12 @@ func TestRunValidationErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"run", "alpine"}, "gocker: images arrive in phase 3; use --rootfs <dir>\nSee 'gocker run --help'.\n"},
+		{[]string{"run"}, "gocker: \"gocker run\" requires an image: gocker run [flags] IMAGE [CMD [ARG...]] (or --rootfs <dir> <cmd>)\nSee 'gocker run --help'.\n"},
+		{[]string{"run", "-u", "a:b:c", "alpine"}, "invalid -u/--user"},
+		{[]string{"run", "--rootfs", dir, "--entrypoint", ""}, "no command specified\nSee 'gocker run --help'.\n"},
+		{[]string{"pull"}, "accepts 1 arg"},
+		{[]string{"pull", "a", "b"}, "accepts 1 arg"},
+		{[]string{"images", "extra"}, "See 'gocker images --help'."},
 		{[]string{"run", "--rootfs", "/does/not/exist", "ls"}, "invalid --rootfs"},
 		{[]string{"run", "--rootfs", file, "ls"}, "is not a directory"},
 		{[]string{"run", "--bogus"}, "gocker: unknown flag: --bogus\nSee 'gocker run --help'.\n"},
@@ -357,8 +365,15 @@ func TestRunValidationErrors(t *testing.T) {
 	if code != 125 || !strings.Contains(stderr, "requires root") {
 		t.Errorf("non-root: code %d, stderr %q", code, stderr)
 	}
+	code, _, stderr = runCLI("run", "alpine")
+	if code != 125 || !strings.Contains(stderr, "requires root") {
+		t.Errorf("non-root image run: code %d, stderr %q", code, stderr)
+	}
 	if len(f.runOpts) != 0 || len(f.spawned) != 0 {
 		t.Error("shim started despite invalid arguments")
+	}
+	if len(f.images.gets) != 0 || len(f.images.pulls) != 0 {
+		t.Errorf("image store used despite invalid arguments: gets %q, pulls %q", f.images.gets, f.images.pulls)
 	}
 	if list, _ := newStore().List(); len(list) != 0 {
 		t.Errorf("%d containers created by invalid runs", len(list))
@@ -366,21 +381,35 @@ func TestRunValidationErrors(t *testing.T) {
 }
 
 func TestHelpExitsZero(t *testing.T) {
-	for _, args := range [][]string{{}, {"--help"}, {"run", "--help"}, {"ps", "-h"}, {"logs", "--help"},
-		{"stop", "--help"}, {"rm", "--help"}, {"stats", "--help"}, {"inspect", "--help"}} {
+	for _, args := range [][]string{{}, {"--help"}, {"run", "--help"}, {"pull", "--help"}, {"images", "--help"},
+		{"ps", "-h"}, {"logs", "--help"}, {"stop", "--help"}, {"rm", "--help"}, {"stats", "--help"}, {"inspect", "--help"}} {
 		if code, _, stderr := runCLI(args...); code != 0 {
 			t.Errorf("%q: code %d, stderr %q", args, code, stderr)
 		}
 	}
-	_, stdout, _ := runCLI("run", "--help")
-	if strings.Contains(strings.ToLower(stdout), "phase 1") || !strings.Contains(stdout, "--detach") ||
-		!strings.Contains(stdout, "--memory") || !strings.Contains(stdout, "--pids-limit") {
+	_, stdout, _ := runCLI("--help")
+	for _, c := range []string{"pull", "images", "run", "rm"} {
+		if !strings.Contains(stdout, "  "+c+" ") {
+			t.Errorf("gocker --help does not list %s:\n%s", c, stdout)
+		}
+	}
+	_, stdout, _ = runCLI("run", "--help")
+	low := strings.ToLower(stdout)
+	if strings.Contains(low, "phase 1") || strings.Contains(low, "phase 3") || !strings.Contains(stdout, "IMAGE [CMD [ARG...]]") ||
+		!strings.Contains(stdout, "--detach") || !strings.Contains(stdout, "--memory") || !strings.Contains(stdout, "--pids-limit") ||
+		!strings.Contains(stdout, "--entrypoint") || !strings.Contains(stdout, "-u, --user") || !strings.Contains(stdout, "--rootfs") {
 		t.Errorf("run --help:\n%s", stdout)
 	}
-	for _, hidden := range []string{"--publish", "--tty", "--volume", "--user"} {
-		if strings.Contains(stdout, hidden) {
-			t.Errorf("run --help shows unsupported %s", hidden)
+	if !strings.Contains(stdout, "-p, --publish") || !strings.Contains(stdout, "--network") || !strings.Contains(stdout, "bridge") {
+		t.Errorf("run --help does not document --publish and the bridge network:\n%s", stdout)
+	}
+	for _, flag := range []string{"-t, --tty", "-v, --volume", "--cap-add", "--cap-drop", "--security-opt", "seccomp=unconfined", "no-new-privileges"} {
+		if !strings.Contains(stdout, flag) {
+			t.Errorf("run --help does not document %s:\n%s", flag, stdout)
 		}
+	}
+	if strings.Contains(low, "not supported yet") || strings.Contains(low, "phase 5") {
+		t.Errorf("run --help mentions unsupported flags:\n%s", stdout)
 	}
 }
 

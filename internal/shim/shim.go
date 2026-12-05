@@ -9,12 +9,34 @@
 // foreground the CLI calls Run itself and plays the shim's role.
 //
 // Run's sequence: claim the created container (ShimPid = this process),
-// cgroups Setup/Create/Open, open container.log, runtime.Start (child born
-// in its cgroup, blocked), state running, Resume, Started(nil), forward
-// signals while waiting, read the OOM counter, close the log, Cleanup, state
-// stopped, delete when AutoRemove. Any start failure ends the same way, with
-// the *runtime.InitError exit code (125 for other errors), before Started
+// cgroups Setup/Create, mount the OverlayFS root of an image container
+// (storage.PrepareRootfs; a --rootfs container is bind-mounted by init
+// instead), cgroup Open, open container.log, with a TTY allocate the pty
+// (size copied from Options.Terminal), runtime.Start (child born in
+// its cgroup, blocked on its sync pipe), network (bridge mode: network and
+// firewall Setup, Attach the child's network namespace, Publish the ports;
+// every mode: network.WriteEtcFiles into the container directory, which
+// init bind-mounts on /etc/hosts, /etc/hostname and /etc/resolv.conf),
+// state running (with the IP), Resume, Started(nil), forward signals while
+// waiting, read the OOM counter, close the log, Cleanup (published ports,
+// network, cgroup and overlay mount; the writable layer stays), state
+// stopped, Remove when AutoRemove. Any start failure (a port already
+// published by another container included: "port is already allocated")
+// aborts the blocked child and ends the same way, with the
+// *runtime.InitError exit code (125 for other errors), before Started
 // reports it: once the caller hears about a failure, the state is final.
+//
+// TTY (Config.TTY, run -t): the pty slave is the container's stdin, stdout
+// and stderr and its controlling terminal; the shim closes its own copy
+// once the child exists. After Resume, internal/tty.Proxy copies the master
+// to container.log (stream stdout) and Options.Stdout, Options.Stdin to the
+// master, and keeps the pty size in step with Options.Terminal. Once the
+// container has exited, Run waits for the proxy to drain the master (EIO:
+// every slave descriptor is closed when the PID namespace dies) before it
+// records the exit. Detached (-dt), the output only goes to the log.
+// Signals are unchanged: the caller decides what reaches Options.Signals
+// (with -it, Ctrl-C reaches the container through the pty's line
+// discipline instead, see internal/cli).
 //
 // Start report (Spawn ↔ Main): the shim writes one JSON object on one line
 // to its fd 3, then closes it:
@@ -24,8 +46,10 @@
 //
 // EOF without a line means the shim died before reporting.
 //
-// Stop, Reconcile and Cleanup may be called by any process (CLI commands):
-// they coordinate through state.json (flock) and the shim's PID + start time.
+// Stop, Reconcile, Cleanup and Remove may be called by any process (CLI
+// commands): they coordinate through state.json (flock) and the shim's PID +
+// start time. Stop sends the container's StopSignal (image config), SIGTERM
+// by default, before killing it.
 //
 // PHASE 2 CONTRACT — owned by the "shim" track. internal/cli and
 // cmd/gocker/main.go rely on the exported API below; keep these signatures.
@@ -45,6 +69,8 @@ import (
 	"github.com/hamoudiayoub/gocker/internal/logs"
 	"github.com/hamoudiayoub/gocker/internal/paths"
 	"github.com/hamoudiayoub/gocker/internal/runtime"
+	"github.com/hamoudiayoub/gocker/internal/storage"
+	"github.com/hamoudiayoub/gocker/internal/tty"
 	"github.com/hamoudiayoub/gocker/internal/types"
 )
 
@@ -56,8 +82,15 @@ type Options struct {
 	Stdin io.Reader
 	// Stdout and Stderr, when non-nil, also receive the container output
 	// (foreground: the terminal). container.log always receives it.
+	// With a TTY (Config.TTY) everything arrives on Stdout, and Stdin is
+	// copied to the pty (internal/tty.Proxy).
 	Stdout io.Writer
 	Stderr io.Writer
+	// Terminal is the user's terminal in the foreground with a TTY: the
+	// container's pty takes its window size before the program starts and
+	// on every SIGWINCH. The caller puts it in raw mode (run -it) and
+	// restores it. Ignored without a TTY; nil means no size sync.
+	Terminal *os.File
 	// Signals received on this channel are forwarded to the container's
 	// PID 1 until it exits. Nil means none.
 	Signals <-chan os.Signal
@@ -92,6 +125,13 @@ type logSink interface {
 	Close() error
 }
 
+// rootfsStore is the part of *storage.Store used by the shim.
+type rootfsStore interface {
+	PrepareRootfs(id string, diffIDs []string) (string, error)
+	UnmountRootfs(id string) error
+	RemoveRootfs(id string) error
+}
+
 // Hooks replaced by unit tests, which must not create namespaces, cgroups
 // or real shims.
 var (
@@ -103,6 +143,7 @@ var (
 		return p, nil
 	}
 	newCgroups = func() cgroupManager { return cgroups.Default() }
+	newStorage = func() rootfsStore { return storage.Default() }
 	openLog    = func(path string) (logSink, error) {
 		w, err := logs.Open(path)
 		if err != nil {
@@ -110,6 +151,8 @@ var (
 		}
 		return w, nil
 	}
+	openTTY          = tty.Open
+	proxyTTY         = tty.Proxy
 	processAlive     = container.ProcessAlive
 	processStartTime = container.ProcessStartTime
 	signalProcess    = container.SignalProcess
@@ -124,6 +167,10 @@ var (
 	killWait = 10 * time.Second
 	// spawnTimeout bounds how long Spawn waits for the shim's report.
 	spawnTimeout = 30 * time.Second
+	// ttyDrainTimeout bounds how long Run waits, once the container has
+	// exited, for the pty proxy to drain the master. It only expires if a
+	// process outside the container still holds the slave.
+	ttyDrainTimeout = 5 * time.Second
 )
 
 func newStore() *container.Store { return container.NewStore(paths.ContainersDir()) }
@@ -151,17 +198,20 @@ func exitCodeOf(err error) int {
 	return runtime.ExitSetupFailed
 }
 
-// clearProcesses forgets the PIDs of a container that is no longer up.
+// clearProcesses forgets the PIDs of a container that is no longer up, and
+// its IP, which Cleanup releases.
 func clearProcesses(st *types.ContainerState) {
 	st.Pid, st.PidStartTime = 0, 0
 	st.ShimPid, st.ShimStartTime = 0, 0
+	st.IP = ""
 }
 
 // Run runs container opts.ID to completion and returns its exit code
 // (128+N when killed by signal N). Start failures are returned as errors;
 // a *runtime.InitError keeps its exit code (126, 127, 125). Whatever
 // happens, the state ends as stopped, Cleanup has run, and the container is
-// deleted when its config has AutoRemove.
+// deleted through Remove when its config has AutoRemove (if Remove fails,
+// the container stays with the error in its state).
 //
 // Exceptions: a container that cannot be loaded or is not in the created
 // state (or is already being started by another live process) is left
@@ -211,6 +261,13 @@ func (s *supervisor) run() (int, error) {
 	if err := cg.Create(s.id, cfg.Resources); err != nil {
 		return s.failStart(fmt.Errorf("create the cgroup of container %s: %w", short(s.id), err))
 	}
+	if cfg.RootfsDir == "" {
+		// Image container: init pivots into the overlay mounted on
+		// paths.ContainerMerged(id).
+		if _, err := newStorage().PrepareRootfs(s.id, cfg.DiffIDs); err != nil {
+			return s.failStart(fmt.Errorf("prepare the root filesystem of container %s: %w", short(s.id), err))
+		}
+	}
 	cgDir, err := cg.Open(s.id)
 	if err != nil {
 		return s.failStart(fmt.Errorf("open the cgroup of container %s: %w", short(s.id), err))
@@ -222,28 +279,64 @@ func (s *supervisor) run() (int, error) {
 	}
 	stdout := &teeWriter{log: logw.Stream(logs.Stdout), extra: s.opts.Stdout}
 	stderr := &teeWriter{log: logw.Stream(logs.Stderr), extra: s.opts.Stderr}
-
-	proc, err := startProcess(runtime.StartOptions{
+	startOpts := runtime.StartOptions{
 		Config:    cfg,
 		CgroupDir: cgDir,
 		Stdin:     s.opts.Stdin,
 		Stdout:    stdout,
 		Stderr:    stderr,
-	})
-	cgDir.Close() // the child is born in the cgroup: the handle is no longer needed
-	if err != nil {
+	}
+	var pty *tty.Pair
+	if cfg.TTY {
+		if pty, err = s.openPTY(); err != nil {
+			cgDir.Close()
+			logw.Close()
+			return s.failStart(err)
+		}
+		startOpts.Stdin, startOpts.Stdout, startOpts.Stderr = pty.Slave, pty.Slave, pty.Slave
+	}
+	// closeIO releases the log and the pty on a failed start.
+	closeIO := func() {
+		if pty != nil {
+			pty.Close()
+		}
 		logw.Close()
+	}
+
+	proc, err := startProcess(startOpts)
+	cgDir.Close() // the child is born in the cgroup: the handle is no longer needed
+	if pty != nil {
+		// Only the container may hold the slave: once it is gone, reading
+		// the master gives EIO.
+		pty.Slave.Close()
+	}
+	if err != nil {
+		closeIO()
 		return s.failStart(fmt.Errorf("start container: %w", err))
 	}
-	if err := s.markRunning(proc.Pid()); err != nil {
+	// The child is blocked on its sync pipe: plug its network in before it
+	// may run anything.
+	ip, err := connect(cfg, proc.Pid())
+	if err != nil {
 		proc.Abort()
-		logw.Close()
+		closeIO()
+		return s.failStart(err)
+	}
+	if err := s.markRunning(proc.Pid(), ip); err != nil {
+		proc.Abort()
+		closeIO()
 		return s.failStart(fmt.Errorf("record container %s as running: %w", short(s.id), err))
 	}
 	if err := proc.Resume(); err != nil {
 		// Resume has already reaped the child.
-		logw.Close()
+		closeIO()
 		return s.failStart(err)
+	}
+	var proxyDone chan error
+	if pty != nil {
+		// Whatever the program wrote since its exec waits in the pty.
+		proxyDone = make(chan error, 1)
+		go func() { proxyDone <- proxyTTY(pty.Master, s.opts.Stdin, stdout, s.opts.Terminal) }()
 	}
 	s.started(nil)
 
@@ -253,6 +346,11 @@ func (s *supervisor) run() (int, error) {
 		problems = append(problems, fmt.Sprintf("wait for the container: %v", werr))
 		if code < 0 {
 			code = runtime.ExitSetupFailed
+		}
+	}
+	if pty != nil {
+		if err := drainPTY(pty, proxyDone); err != nil {
+			problems = append(problems, err.Error())
 		}
 	}
 	// Read the OOM counter before Cleanup removes the cgroup. Best effort:
@@ -282,6 +380,45 @@ func (s *supervisor) run() (int, error) {
 	return code, nil
 }
 
+// openPTY allocates the container's pseudo-terminal and gives it the size
+// of Options.Terminal, so that the program sees it from its first
+// instruction (the proxy keeps it in step afterwards).
+func (s *supervisor) openPTY() (*tty.Pair, error) {
+	p, err := openTTY()
+	if err != nil {
+		return nil, fmt.Errorf("allocate a pseudo-terminal for container %s: %w", short(s.id), err)
+	}
+	if s.opts.Terminal != nil {
+		tty.CopySize(s.opts.Terminal, p.Master) // best effort: 0x0 is not fatal
+	}
+	return p, nil
+}
+
+// drainPTY waits for the pty proxy (done) to copy what the exited container
+// left in the pty, then closes the pty. If a process outside the container
+// still holds the slave, it gives up after ttyDrainTimeout: closing the
+// master interrupts the proxy's read.
+func drainPTY(p *tty.Pair, done <-chan error) error {
+	defer p.Close()
+	timer := time.NewTimer(ttyDrainTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("copy the pseudo-terminal output: %w", err)
+		}
+		return nil
+	case <-timer.C:
+	}
+	p.Master.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		// Blocked writing to Options.Stdout: leave it behind.
+	}
+	return fmt.Errorf("the pseudo-terminal output was not drained within %v: a process outside the container still holds it", ttyDrainTimeout)
+}
+
 // refuse reports a failure that leaves the container untouched.
 func (s *supervisor) refuse(err error) (int, error) {
 	s.started(err)
@@ -289,7 +426,7 @@ func (s *supervisor) refuse(err error) (int, error) {
 }
 
 // failStart ends a start that went wrong: Cleanup, state stopped with the
-// error's exit code, removal when AutoRemove, then Started(err).
+// error's exit code, Remove when AutoRemove, then Started(err).
 func (s *supervisor) failStart(err error) (int, error) {
 	code := exitCodeOf(err)
 	msg := err.Error()
@@ -323,8 +460,9 @@ func (s *supervisor) claim() error {
 	return err
 }
 
-// markRunning records the container as running with its PID 1.
-func (s *supervisor) markRunning(pid int) error {
+// markRunning records the container as running with its PID 1 and its
+// bridge IP ("" outside the bridge network).
+func (s *supervisor) markRunning(pid int, ip string) error {
 	pidStart, _ := processStartTime(pid)
 	self := getpid()
 	selfStart, _ := processStartTime(self)
@@ -335,6 +473,7 @@ func (s *supervisor) markRunning(pid int) error {
 		st.Status = types.StatusRunning
 		st.Pid, st.PidStartTime = pid, pidStart
 		st.ShimPid, st.ShimStartTime = self, selfStart
+		st.IP = ip
 		st.StartedAt = now().UTC()
 		st.FinishedAt = time.Time{}
 		st.ExitCode = nil
@@ -360,9 +499,20 @@ func (s *supervisor) markStopped(code *int, oom bool, msg string) {
 	})
 }
 
-// remove deletes the container (AutoRemove). Already gone is fine.
+// remove deletes the stopped container (AutoRemove) through Remove. Already
+// gone is fine. On failure the container stays, with the error appended to
+// its state's Error, so that `gocker rm` can retry.
 func (s *supervisor) remove() {
-	s.store.Delete(s.id)
+	if err := Remove(s.id); err != nil {
+		s.store.UpdateState(s.id, func(st *types.ContainerState) error {
+			msg := "auto-remove: " + err.Error()
+			if st.Error != "" {
+				msg = st.Error + "; " + msg
+			}
+			st.Error = msg
+			return nil
+		})
+	}
 }
 
 // waitForwarding waits for the container to exit while forwarding the
@@ -436,15 +586,63 @@ func firstErr(errs ...error) error {
 	return nil
 }
 
-// Cleanup releases what container id holds on the host: its cgroup today,
-// its network and root filesystem in later phases. Idempotent; safe to call
-// after a crash, for a container that never started, or twice.
+// Cleanup releases what container id holds on the host: its published
+// ports (firewall Unpublish), its bridge attachment (network Detach: host
+// veth and IP), its cgroup and the OverlayFS mount of its root filesystem
+// (the writable layer stays, so a stopped container keeps its changes until
+// Remove). Every step is attempted, whatever the network mode (each is a
+// no-op when there is nothing to release); the errors are joined.
+// Idempotent; safe to call after a crash, for a container that never
+// started (or a --rootfs one, which has no overlay), or twice.
 func Cleanup(id string) error {
 	if !container.ValidID(id) {
 		return fmt.Errorf("cleanup: invalid container ID %q", id)
 	}
+	var errs []error
+	if err := newFirewall().Unpublish(id); err != nil {
+		errs = append(errs, fmt.Errorf("cleanup container %s: unpublish ports: %w", short(id), err))
+	}
+	if err := newNetwork().Detach(id); err != nil {
+		errs = append(errs, fmt.Errorf("cleanup container %s: detach from the bridge network: %w", short(id), err))
+	}
 	if err := newCgroups().Destroy(id); err != nil {
-		return fmt.Errorf("cleanup container %s: remove cgroup: %w", short(id), err)
+		errs = append(errs, fmt.Errorf("cleanup container %s: remove cgroup: %w", short(id), err))
+	}
+	if err := newStorage().UnmountRootfs(id); err != nil {
+		errs = append(errs, fmt.Errorf("cleanup container %s: unmount root filesystem: %w", short(id), err))
+	}
+	return errors.Join(errs...)
+}
+
+// Remove deletes container id for good: Cleanup, then its root filesystem
+// (writable layer included, storage.RemoveRootfs), then its directory in
+// the store. The overlay is always unmounted before anything is deleted, and
+// a failed step stops the removal, so that it can be retried. A container
+// recorded as running or paused is refused: stop it first (callers go
+// through Reconcile or Stop). Idempotent: a container already gone is not
+// an error.
+func Remove(id string) error {
+	if !container.ValidID(id) {
+		return fmt.Errorf("remove: invalid container ID %q", id)
+	}
+	store := newStore()
+	st, err := store.LoadState(id)
+	switch {
+	case errors.Is(err, container.ErrNotFound):
+		// Gone, or never fully created: release whatever may be left.
+	case err != nil:
+		return fmt.Errorf("load container %s: %w", short(id), err)
+	case isUp(st):
+		return fmt.Errorf("container %s is %s: stop it first", short(id), st.Status)
+	}
+	if err := Cleanup(id); err != nil {
+		return err
+	}
+	if err := newStorage().RemoveRootfs(id); err != nil {
+		return fmt.Errorf("delete the root filesystem of container %s: %w", short(id), err)
+	}
+	if err := store.Delete(id); err != nil && !errors.Is(err, container.ErrNotFound) {
+		return err // "delete container <id>: ..."
 	}
 	return nil
 }

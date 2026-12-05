@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hamoudiayoub/gocker/internal/container"
+	"github.com/hamoudiayoub/gocker/internal/network"
 	"github.com/hamoudiayoub/gocker/internal/paths"
 	"github.com/hamoudiayoub/gocker/internal/runtime"
 	"github.com/hamoudiayoub/gocker/internal/types"
@@ -188,6 +189,179 @@ func (c *fakeCgroups) callList() []string {
 	return append([]string(nil), c.calls...)
 }
 
+// fakeStorage records the calls of the shim instead of mounting anything.
+type fakeStorage struct {
+	prepareErr, unmountErr, removeErr error
+	// onCall runs for each call, after it is recorded.
+	onCall func(call, id string)
+
+	mu      sync.Mutex
+	calls   []string
+	diffIDs []string
+}
+
+func (s *fakeStorage) record(call, id string) {
+	s.mu.Lock()
+	s.calls = append(s.calls, call)
+	f := s.onCall
+	s.mu.Unlock()
+	if f != nil {
+		f(call, id)
+	}
+}
+
+func (s *fakeStorage) PrepareRootfs(id string, diffIDs []string) (string, error) {
+	s.mu.Lock()
+	s.diffIDs = append([]string(nil), diffIDs...)
+	s.mu.Unlock()
+	s.record("prepare", id)
+	if s.prepareErr != nil {
+		return "", s.prepareErr
+	}
+	return paths.ContainerMerged(id), nil
+}
+
+func (s *fakeStorage) UnmountRootfs(id string) error {
+	s.record("unmount", id)
+	return s.unmountErr
+}
+
+func (s *fakeStorage) RemoveRootfs(id string) error {
+	s.record("remove", id)
+	return s.removeErr
+}
+
+func (s *fakeStorage) callList() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.calls...)
+}
+
+// netLog records the calls of the network, firewall and /etc fakes in
+// one list, so that tests can check their order.
+type netLog struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *netLog) add(call string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, call)
+}
+
+func (l *netLog) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.calls...)
+}
+
+// fakeNetwork records the calls of the shim instead of creating links.
+// Calls are logged as "net-setup", "attach", "detach".
+type fakeNetwork struct {
+	log                            *netLog
+	setupErr, attachErr, detachErr error
+	// ip is the address Attach returns.
+	ip string
+
+	mu         sync.Mutex
+	attachID   string
+	attachPid  int
+	detachedID []string
+}
+
+func (n *fakeNetwork) Setup() error {
+	n.log.add("net-setup")
+	return n.setupErr
+}
+
+func (n *fakeNetwork) Attach(id string, pid int) (*types.NetworkAttachment, error) {
+	n.log.add("attach")
+	n.mu.Lock()
+	n.attachID, n.attachPid = id, pid
+	n.mu.Unlock()
+	if n.attachErr != nil {
+		return nil, n.attachErr
+	}
+	return &types.NetworkAttachment{IP: n.ip, PrefixLen: 16, Gateway: paths.Gateway, HostVeth: "veth" + id[:7]}, nil
+}
+
+func (n *fakeNetwork) Detach(id string) error {
+	n.log.add("detach")
+	n.mu.Lock()
+	n.detachedID = append(n.detachedID, id)
+	n.mu.Unlock()
+	return n.detachErr
+}
+
+// fakeFirewall records the calls of the shim instead of touching nftables.
+// Calls are logged as "fw-setup", "publish", "unpublish".
+type fakeFirewall struct {
+	log                                *netLog
+	setupErr, publishErr, unpublishErr error
+
+	mu           sync.Mutex
+	publishID    string
+	publishIP    string
+	publishPorts []types.PortMapping
+	unpublished  []string
+}
+
+func (f *fakeFirewall) Setup() error {
+	f.log.add("fw-setup")
+	return f.setupErr
+}
+
+func (f *fakeFirewall) Publish(id, ip string, ports []types.PortMapping) error {
+	f.log.add("publish")
+	f.mu.Lock()
+	f.publishID, f.publishIP = id, ip
+	f.publishPorts = append([]types.PortMapping(nil), ports...)
+	f.mu.Unlock()
+	return f.publishErr
+}
+
+func (f *fakeFirewall) Unpublish(id string) error {
+	f.log.add("unpublish")
+	f.mu.Lock()
+	f.unpublished = append(f.unpublished, id)
+	f.mu.Unlock()
+	return f.unpublishErr
+}
+
+// fakeEtc replaces network.WriteEtcFiles; calls are logged as "etc".
+type fakeEtc struct {
+	log *netLog
+	err error
+
+	mu    sync.Mutex
+	dir   string
+	files network.EtcFiles
+	n     int
+}
+
+func (e *fakeEtc) write(dir string, f network.EtcFiles) error {
+	e.log.add("etc")
+	e.mu.Lock()
+	e.dir, e.files = dir, f
+	e.n++
+	e.mu.Unlock()
+	return e.err
+}
+
+// installNetworkFakes points the network, firewall and /etc hooks at new
+// fakes sharing one call log.
+func installNetworkFakes() (*netLog, *fakeNetwork, *fakeFirewall, *fakeEtc) {
+	l := &netLog{}
+	n := &fakeNetwork{log: l, ip: "10.88.0.2"}
+	f := &fakeFirewall{log: l}
+	e := &fakeEtc{log: l}
+	newNetwork = func() networkManager { return n }
+	newFirewall = func() firewallManager { return f }
+	writeEtcFiles = e.write
+	return l, n, f, e
+}
+
 // fakeLog keeps container.log in memory.
 type fakeLog struct {
 	writeErr error
@@ -260,8 +434,14 @@ type harness struct {
 	t     *testing.T
 	store *container.Store
 	cg    *fakeCgroups
+	st    *fakeStorage
 	log   *fakeLog
 	clock *fakeClock
+	// Network, firewall and /etc fakes, with their shared call log.
+	net    *fakeNetwork
+	fw     *fakeFirewall
+	etc    *fakeEtc
+	netLog *netLog
 
 	proc       *fakeProcess // returned by startProcess
 	startErr   error
@@ -281,15 +461,19 @@ type harness struct {
 // saveHooks restores every package hook when the test ends.
 func saveHooks(t *testing.T) {
 	t.Helper()
-	sp, nc, ol := startProcess, newCgroups, openLog
+	sp, nc, ns, ol := startProcess, newCgroups, newStorage, openLog
+	nn, nf, we := newNetwork, newFirewall, writeEtcFiles
 	pa, pst, sig := processAlive, processStartTime, signalProcess
 	gp, n, sl := getpid, now, sleep
 	pi, kw, st := pollInterval, killWait, spawnTimeout
+	ot, pt, td := openTTY, proxyTTY, ttyDrainTimeout
 	t.Cleanup(func() {
-		startProcess, newCgroups, openLog = sp, nc, ol
+		startProcess, newCgroups, newStorage, openLog = sp, nc, ns, ol
+		newNetwork, newFirewall, writeEtcFiles = nn, nf, we
 		processAlive, processStartTime, signalProcess = pa, pst, sig
 		getpid, now, sleep = gp, n, sl
 		pollInterval, killWait, spawnTimeout = pi, kw, st
+		openTTY, proxyTTY, ttyDrainTimeout = ot, pt, td
 	})
 }
 
@@ -301,11 +485,13 @@ func newHarness(t *testing.T) *harness {
 		t:     t,
 		store: container.NewStore(paths.ContainersDir()),
 		cg:    &fakeCgroups{},
+		st:    &fakeStorage{},
 		log:   &fakeLog{},
 		clock: newFakeClock(),
 		proc:  newFakeProcess(4242),
 		alive: map[int]bool{},
 	}
+	h.netLog, h.net, h.fw, h.etc = installNetworkFakes()
 	startProcess = func(opts runtime.StartOptions) (process, error) {
 		h.mu.Lock()
 		h.startCalls++
@@ -320,6 +506,7 @@ func newHarness(t *testing.T) *harness {
 		return h.proc, nil
 	}
 	newCgroups = func() cgroupManager { return h.cg }
+	newStorage = func() rootfsStore { return h.st }
 	openLog = func(path string) (logSink, error) {
 		h.mu.Lock()
 		h.logPath = path

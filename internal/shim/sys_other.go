@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 func shimCommand(id string, report *os.File) (*exec.Cmd, error) {
@@ -13,5 +14,8 @@ func shimCommand(id string, report *os.File) (*exec.Cmd, error) {
 }
 
 func openReportFD() *os.File { return nil }
+
+// signalNum knows no signal names outside Linux: stop signals fall back to SIGTERM.
+func signalNum(name string) syscall.Signal { return 0 }
 
 func shimSignals() <-chan os.Signal { return nil }
