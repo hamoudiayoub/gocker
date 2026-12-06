@@ -1,7 +1,7 @@
 // Package initproc runs inside the container, in the re-executed child
 // ("gocker init <id>"), before the container program replaces it via execve.
 //
-// Sequence (see docs/design.md §4): refuse unless started by the runtime,
+// Sequence (see "How it works" in the README): refuse unless started by the runtime,
 // mark the pipes close-on-exec, block until the go signal on fd 3,
 // unshare the cgroup namespace (when runtime.UnshareCgroupEnv says so),
 // load config.json, set the hostname, bring lo up (own network namespace

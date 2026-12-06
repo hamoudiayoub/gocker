@@ -32,7 +32,7 @@ var (
 )
 
 // connect does, from the host, what the container needs before its program
-// may run (design §4, step 5): with the bridge network, it sets up the
+// may run (step 3 of "How it works" in the README): with the bridge network, it sets up the
 // bridge and the nftables table, attaches the blocked child whose host PID
 // is pid (veth, eth0, IP, default route) and publishes cfg.Ports to its IP;
 // in every mode, it writes the hosts, hostname and resolv.conf files that

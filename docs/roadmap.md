@@ -1,9 +1,9 @@
 # Gocker — Roadmap
 
 Gocker is built in seven phases. Each phase ends with a demo that proves it works
-and a Git tag (`v0.1` … `v0.7`). Phases map onto the nine steps of
-[design.md §5](design.md#5-plan-dimplémentation); steps that share the same kernel
-mechanisms are grouped so several agents can work on one phase in parallel.
+and a Git tag (`v0.1` … `v0.7`). Phases group the nine steps of the original plan;
+steps that share the same kernel mechanisms are grouped, and each phase is split into
+tracks that can be built in parallel.
 
 | Phase | Theme | Design steps | Parallel tracks | Tag |
 |---|---|---|---|---|
@@ -85,8 +85,8 @@ isolation, the root listing and that no mount leaks onto the host.
 - `internal/network` (netlink, no `ip` binary): bridge `gocker0` 10.88.0.1/16, ip_forward,
   IPAM in `ipam.json` under flock, veth pair, `eth0` in the container netns, default route,
   `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` bind-mounted by rootfs.
-- `internal/firewall` (nftables over netlink, no `iptables` binary — design §3.6 assumed
-  iptables; WSL and recent distributions ship nftables only): table `gocker` with
+- `internal/firewall` (nftables over netlink, no `iptables` binary — the original plan
+  assumed iptables; WSL and recent distributions ship nftables only): table `gocker` with
   masquerade of the subnet and `-p` DNAT from outside and from the host (127.0.0.1 via
   route_localnet). Rules are tagged with the container ID for crash-safe cleanup.
 - Default network mode becomes `bridge`; `ps` gains a PORTS column.
@@ -94,7 +94,7 @@ isolation, the root listing and that no mount leaks onto the host.
 
 ## Phase 5 — Interaction and security (v0.5)
 
-- `internal/nsenter`: `exec` in pure Go, without the cgo constructor of design §3.1: a
+- `internal/nsenter`: `exec` in pure Go, without runc's cgo constructor: a
   goroutine locked to its OS thread unshares CLONE_FS, setns()es into the container's
   namespaces and forks a gocker helper there (born in the container's cgroup), which
   applies user and security and execve()s the command. Keeps the build cgo-free, so it

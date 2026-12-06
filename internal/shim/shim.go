@@ -1,5 +1,5 @@
-// Package shim supervises one container from start to finish (design §2
-// and §4): it creates the cgroup, starts the container through
+// Package shim supervises one container from start to finish (see "How it
+// works" in the README): it creates the cgroup, starts the container through
 // internal/runtime, records the state, copies stdout/stderr into
 // container.log, waits for the exit, records the exit code and OOM kill,
 // and releases host resources.

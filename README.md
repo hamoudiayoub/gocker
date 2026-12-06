@@ -70,8 +70,7 @@ flowchart LR
 5. The shim copies the output to `container.log`, waits for the exit, records the
    exit code and OOM kill, and releases every host resource.
 
-The details, in French: [docs/design.md](docs/design.md). The build-up in seven
-phases: [docs/roadmap.md](docs/roadmap.md).
+The build-up in seven phases: [docs/roadmap.md](docs/roadmap.md).
 
 Design choices worth noting:
 
@@ -249,5 +248,5 @@ internal/
   build/              Dockerfile parser and builder
   tty/, logs/, volume/, lock/, paths/, types/, testutil/
 test/integration/     integration, chaos and leak tests; in-process registry; probe
-docs/                 design (French), roadmap, benchmarks
+docs/                 roadmap, benchmarks
 ```
